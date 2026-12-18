@@ -1,0 +1,252 @@
+"""Automated verification suite for Deshpriya 6080 CRM (Section 7 assertions + API checks)."""
+from __future__ import annotations
+
+import csv
+import io
+import os
+from pathlib import Path
+import sys
+
+# Ensure project root is importable
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fastapi.testclient import TestClient
+
+from backend.app import app
+from backend.config import ADBLUE_DEF_REGEX, DB_PATH, SNAPSHOT_DATE
+from backend.database import db_session
+from backend.etl import run_full_etl
+from backend.whatsapp import build_whatsapp_export_rows, validate_whatsapp_copy
+
+
+def run_all_assertions() -> None:
+    print("=== Running Automated Verification Suite ===")
+    with db_session(DB_PATH) as conn:
+        # 1. ageing_footer_rows == 0
+        ageing_footer_rows = conn.execute(
+            "SELECT COUNT(*) FROM ageing_invoices WHERE profit_centre IS NULL OR profit_centre = '' OR invoice_date IS NULL OR invoice_date = ''"
+        ).fetchone()[0]
+        assert ageing_footer_rows == 0, f"Expected 0 footer rows, got {ageing_footer_rows}"
+        print("[PASS] 1. ageing_footer_rows == 0")
+
+        # 2. retail_vehs_excluding_vecv == 2006
+        retail_vehs = conn.execute(
+            "SELECT COUNT(*) FROM vehicles_master WHERE is_6080_vehicle = 1 AND is_vecv_oem = 0"
+        ).fetchone()[0]
+        assert retail_vehs == 2006, f"Expected 2006 retail 6080 vehicles, got {retail_vehs}"
+        print(f"[PASS] 2. retail_vehs_excluding_vecv == {retail_vehs}")
+
+        # 3 & 4 & 5. WhatsApp exports: zero overlap, zero AdBlue on CNG/EV/Bus, 100% 12-digit E.164
+        owner_rows = build_whatsapp_export_rows(conn, queue_type="owners", bucket="ALL", lang="en")
+        driver_rows = build_whatsapp_export_rows(conn, queue_type="drivers", bucket="ALL", lang="en")
+        owner_phones = {r["phone_e164"] for r in owner_rows}
+        driver_phones = {r["phone_e164"] for r in driver_rows}
+        overlap = owner_phones & driver_phones
+        assert len(overlap) == 0, f"Expected zero Owner/Driver phone overlap, got {len(overlap)}"
+        print(f"[PASS] 3. len(owner_phones & driver_phones) == 0 (owners={len(owner_phones)}, drivers={len(driver_phones)})")
+
+        cng_ev_bus_with_adblue_copy = 0
+        exported_e164_phones: list[str] = []
+        for row in owner_rows + driver_rows:
+            exported_e164_phones.append(row["phone_e164"])
+            ok, violations = validate_whatsapp_copy(row["message_text"], is_cng_ev_bus=bool(row["is_cng_ev_bus"]))
+            assert ok, f"Copy violation for {row['veh_key']}: {violations}"
+            if row["is_cng_ev_bus"]:
+                assert row["template_code"] == "T8", f"CNG/EV/Bus {row['veh_key']} not routed to T8"
+                if ADBLUE_DEF_REGEX.search(row["message_text"]):
+                    cng_ev_bus_with_adblue_copy += 1
+        assert cng_ev_bus_with_adblue_copy == 0, f"Found {cng_ev_bus_with_adblue_copy} CNG/EV/Bus rows with AdBlue copy"
+        print("[PASS] 4. cng_ev_bus_with_adblue_copy == 0 (all routed to T8)")
+
+        assert len(exported_e164_phones) > 0, "No exported E.164 phones found"
+        assert all(len(p) == 12 and p.startswith("91") and p.isdigit() for p in exported_e164_phones), "Invalid E.164 phone in export"
+        print(f"[PASS] 5. all 12-digit Indian E.164 phones valid ({len(exported_e164_phones)} checked)")
+
+        # 6. telematics_b2b_quarantined_in_outreach == 0
+        b2b_in_outreach = conn.execute(
+            "SELECT COUNT(*) FROM vehicles_master WHERE is_b2b_quarantined = 1 AND priority_bucket IS NOT NULL"
+        ).fetchone()[0]
+        assert b2b_in_outreach == 0, f"Found {b2b_in_outreach} B2B/OEM quarantined vehicles in outreach"
+        print("[PASS] 6. telematics_b2b_quarantined_in_outreach == 0")
+
+        # 7. active_6080_false_defectors == 0
+        false_defectors = conn.execute(
+            """
+            SELECT COUNT(*) FROM vehicles_master
+            WHERE is_6081_defector = 1
+              AND (last_6080_visit_dt IS NULL OR competitor_visit_dt IS NULL OR last_6080_visit_dt >= competitor_visit_dt)
+            """
+        ).fetchone()[0]
+        assert false_defectors == 0, f"Found {false_defectors} false 6080 defectors"
+        print("[PASS] 7. active_6080_false_defectors == 0")
+
+        # 7b. No stale past predicted_next_pm_dt and no recent-visitor wrongly marked Dormant (>2yr)
+        stale_pm = conn.execute(
+            "SELECT COUNT(*) FROM vehicles_master WHERE is_6080_vehicle = 1 AND is_vecv_oem = 0 AND predicted_next_pm_dt < ?",
+            (SNAPSHOT_DATE,),
+        ).fetchone()[0]
+        assert stale_pm == 0, f"Found {stale_pm} 6080 retail vehicles with predicted_next_pm_dt < {SNAPSHOT_DATE}"
+        false_dormant = conn.execute(
+            "SELECT COUNT(*) FROM vehicles_master WHERE is_6080_vehicle = 1 AND is_vecv_oem = 0 AND pm_status = 'Dormant (>2yr)' AND last_6080_visit_dt >= '2024-12-18'"
+        ).fetchone()[0]
+        assert false_dormant == 0, f"Found {false_dormant} recent 6080 vehicles wrongly marked Dormant (>2yr)"
+        print("[PASS] 7b. zero stale past predicted_next_pm_dt & zero false Dormant (>2yr) flags")
+
+        # 7c. Deduplicated 25km telematics days <= 365
+        max_25km = conn.execute("SELECT COALESCE(MAX(days_25km_1y), 0) FROM vehicles_master").fetchone()[0]
+        assert max_25km <= 365, f"Expected days_25km_1y <= 365 after dedupe, got {max_25km}"
+        print(f"[PASS] 7c. max(days_25km_1y) == {max_25km} (<= 365)")
+
+        # 7d. Zero expired FS coupons (> +15,000 km) & zero skipped earlier FS stages
+        expired_fs = conn.execute(
+            "SELECT COUNT(*) FROM vehicles_master WHERE is_vecv_oem = 0 AND is_b2b_quarantined = 0 AND next_fs_stage IS NOT NULL AND projected_odo > next_fs_target_km + 15000"
+        ).fetchone()[0]
+        assert expired_fs == 0, f"Found {expired_fs} expired FS coupons pitched"
+        skipped_fs = conn.execute(
+            """
+            SELECT COUNT(*) FROM vehicles_master v
+            LEFT JOIN free_service_opp f ON v.chassis_no = f.chassis_no
+            LEFT JOIN vehicle_item_intel i ON v.chassis_no = i.chassis_no
+            WHERE v.next_fs_stage = 'FS-1'
+              AND (f.fs2_date IS NOT NULL OR f.fs3_date IS NOT NULL OR i.fs2_dt IS NOT NULL OR i.fs3_dt IS NOT NULL)
+            """
+        ).fetchone()[0]
+        assert skipped_fs == 0, f"Found {skipped_fs} vehicles pitched FS-1 despite FS-2/3 already done"
+        print("[PASS] 7d. zero expired FS coupons & zero skipped earlier FS stages")
+
+    # 8. idempotent_reingest_row_delta == 0
+    reingest = run_full_etl()
+    deltas = {k: v["delta"] for k, v in reingest["ingested"].items()}
+    assert all(d == 0 for d in deltas.values()), f"Non-zero reingest delta: {deltas}"
+    print(f"[PASS] 8. idempotent_reingest_row_delta == 0 ({deltas})")
+
+    # 9. API & Auth/Role Tests via FastAPI TestClient
+    with TestClient(app) as client:
+        # 9z. Public health & Auth/RBAC gates
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/dashboard/summary").status_code == 401, "Expected 401 unauthenticated"
+
+        # Login as CRE ('sefali') -> allowed on CRM, forbidden (403) on Admin user list
+        r_cre = client.post("/api/auth/login", json={"username": "sefali", "password": os.environ.get("CRM_CRE_PASSWORD", "Cre@6080")})
+        assert r_cre.status_code == 200 and r_cre.json()["user"]["role"] == "cre"
+        assert client.get("/api/queues/P1").status_code == 200
+        assert client.get("/api/auth/users").status_code == 403, "Expected 403 for CRE on admin users endpoint"
+        client.post("/api/auth/logout")
+
+        # Login as Admin ('admin') -> full access
+        r_adm = client.post("/api/auth/login", json={"username": os.environ.get("CRM_ADMIN_USER", "admin"), "password": os.environ.get("CRM_ADMIN_PASSWORD", "Deshpriya@6080")})
+        assert r_adm.status_code == 200 and r_adm.json()["user"]["role"] == "admin"
+        assert client.get("/api/auth/users").status_code == 200
+        print("[PASS] 9z. Auth (401 unauth, 403 CRE on admin route, 200 Admin login) OK")
+
+        r_dash = client.get("/api/dashboard/summary")
+        assert r_dash.status_code == 200
+        dash = r_dash.json()
+        assert dash["kpis"]["retail_6080_vehicles"] == 2006
+        assert dash["item_report"]["item_lines_count"] == 118081
+        print(f"[PASS] 9a. Dashboard summary OK (P1={dash['kpis']['p1_count']}, P2={dash['kpis']['p2_count']}, P3={dash['kpis']['p3_count']}, P4={dash['kpis']['p4_count']}, P5={dash['kpis']['p5_count']})")
+
+        r_fs = client.get("/api/predictable-fs?stage=ALL")
+        assert r_fs.status_code == 200 and r_fs.json()["summary"]["total_pool"] > 0
+        print(f"[PASS] 9b. Predictable Next FS OK (pool={r_fs.json()['summary']['total_pool']})")
+
+        r_pm = client.get("/api/pm-vehicles?tab=major_overhaul")
+        assert r_pm.status_code == 200 and r_pm.json()["count"] > 0
+        print(f"[PASS] 9c. PM & Major Overhaul OK (major_overhaul={r_pm.json()['count']})")
+
+        r_roi = client.get(f"/api/call-lists/best-roi?start_date={SNAPSHOT_DATE}&end_date=2026-12-31&limit=25")
+        assert r_roi.status_code == 200 and r_roi.json()["returned"] == 25
+        print(f"[PASS] 9d. Best ROI Call List OK (top 25 expected ROI = Rs.{r_roi.json()['total_expected_roi_inr']:,.0f})")
+
+        r_opt = client.get(f"/api/call-lists/campaign-optimizer?start_date={SNAPSHOT_DATE}&end_date=2026-12-25&daily_cap=20")
+        assert r_opt.status_code == 200 and r_opt.json()["total_calls"] >= 160
+        day1_items = r_opt.json()["schedule"][0]["items"]
+        assert all(it.get("pm_status") != "Dormant (>2yr)" for it in day1_items), "Dormant (>2yr) found in Day 1 campaign optimizer"
+        assert all(
+            (it.get("pm_status") != "Truly Churned (<2yr)" and (it.get("pm_cycle_ratio") or 0) <= 1.75)
+            or it.get("next_fs_stage") is not None
+            or it.get("is_parts_only_leakage") == 1
+            or it.get("is_unbilled_walkaway_2026") == 1
+            for it in day1_items
+        ), "Chronic PM skipper without fresh trigger found in Day 1 campaign optimizer"
+        unique_probs = {it["conversion_prob"] for it in day1_items}
+        assert len(unique_probs) >= 3, f"Expected differentiated probabilities on Day 1, got {unique_probs}"
+        opt_phones = [it["target_phone"] for it in r_opt.json()["items"]]
+        assert len(opt_phones) == len(set(opt_phones)), "Duplicate owner phone found in bundled Campaign Optimizer"
+        print(f"[PASS] 9e. Campaign Optimizer (to 2026-12-25) OK (calls={r_opt.json()['total_calls']}, unique_phones={len(opt_phones)}, exp_conv={r_opt.json()['expected_conversions']})")
+
+        r_adp = client.get("/api/adaptive/insights")
+        assert r_adp.status_code == 200 and "bucket_weights" in r_adp.json()["adaptive"]
+        print("[PASS] 9e2. Adaptive Bayesian insights endpoint OK")
+
+        r_rep = client.get("/api/reports/daily-whatsapp?mode=detailed")
+        assert r_rep.status_code == 200 and "Deshpriya Engineering" in r_rep.json()["text"]
+        ok_rep, rep_viol = validate_whatsapp_copy(r_rep.json()["text"], is_cng_ev_bus=False)
+        assert ok_rep, f"Daily report guardrail violation: {rep_viol}"
+        print("[PASS] 9f. Daily Higher-Authority WhatsApp Report OK & guardrail-compliant")
+
+        # 9g. Blacklist + Refresh instant propagation test (using a real phone then restoring it)
+        sample_phone = next(iter(owner_phones))
+        r_bl_add = client.post("/api/blacklist", json={"phone": sample_phone, "reason": "Automated test check", "added_by": "pytest"})
+        assert r_bl_add.status_code == 200
+        with db_session(DB_PATH) as conn:
+            still_present = conn.execute(
+                "SELECT COUNT(*) FROM vehicles_master WHERE owner_phone = ? OR driver_phone = ?",
+                (sample_phone, sample_phone),
+            ).fetchone()[0]
+        assert still_present == 0, f"Blacklisted phone {sample_phone} still appeared in {still_present} vehicles"
+        r_bl_del = client.delete(f"/api/blacklist/{sample_phone}")
+        assert r_bl_del.status_code == 200
+        print("[PASS] 9g. In-app Blacklist + Instant Refresh verified & cleaned up")
+
+        # 9h. Disposition + live odometer recalibration + Vehicle Sold suppression test + cleanup
+        sample_vk = r_roi.json()["items"][0]["veh_key"]
+        with db_session(DB_PATH) as conn:
+            orig_row = dict(conn.execute(
+                "SELECT last_odo, projected_odo, km_per_day, expected_pm_days, pm_cycle_ratio, pm_status, predicted_next_pm_dt, major_overhaul_due, next_fs_stage, next_fs_target_km, predicted_next_fs_dt FROM vehicles_master WHERE veh_key = ?",
+                (sample_vk,),
+            ).fetchone())
+
+        r_disp = client.post("/api/dispositions", json={
+            "veh_key": sample_vk,
+            "cre_name": "Sefali",
+            "outcome": "Vehicle Sold",
+            "actual_odometer_reported": 145000,
+            "notes": "VERIFY_TEST_ROW",
+        })
+        assert r_disp.status_code == 200
+        assert r_disp.json()["recalibrated"]["projected_odo"] == 145000
+        disp_id = r_disp.json()["id"]
+        r_opt_after = client.get(f"/api/call-lists/campaign-optimizer?start_date={SNAPSHOT_DATE}&end_date=2026-12-25&daily_cap=20")
+        assert all(it["veh_key"] != sample_vk for it in r_opt_after.json()["items"]), "Vehicle Sold was not suppressed from Campaign Optimizer"
+        with db_session(DB_PATH) as conn:
+            conn.execute("DELETE FROM cre_outreach_log WHERE id = ?", (disp_id,))
+            conn.execute(
+                """
+                UPDATE vehicles_master
+                SET last_call_date = NULL, last_disposition = NULL, last_callback_date = NULL,
+                    last_odo = ?, projected_odo = ?, km_per_day = ?, expected_pm_days = ?,
+                    pm_cycle_ratio = ?, pm_status = ?, predicted_next_pm_dt = ?,
+                    major_overhaul_due = ?, next_fs_stage = ?, next_fs_target_km = ?, predicted_next_fs_dt = ?
+                WHERE veh_key = ?
+                """,
+                (
+                    orig_row["last_odo"], orig_row["projected_odo"], orig_row["km_per_day"],
+                    orig_row["expected_pm_days"], orig_row["pm_cycle_ratio"], orig_row["pm_status"],
+                    orig_row["predicted_next_pm_dt"], orig_row["major_overhaul_due"],
+                    orig_row["next_fs_stage"], orig_row["next_fs_target_km"], orig_row["predicted_next_fs_dt"],
+                    sample_vk,
+                ),
+            )
+        print("[PASS] 9h. Disposition, live odometer recalibration & Vehicle Sold suppression verified & cleaned up")
+
+        r_spa = client.get("/")
+        assert r_spa.status_code == 200 and "Deshpriya Engineering (6080)" in r_spa.text
+        print("[PASS] 9i. React SPA production bundle served at GET /")
+        print("\nALL VERIFICATION ASSERTIONS PASSED!")
+
+
+if __name__ == "__main__":
+    run_all_assertions()

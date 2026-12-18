@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: deshpriya-6080-crm
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: CRM_SECRET_KEY
+        generateValue: true
+      - key: CRM_ADMIN_PASSWORD
+        sync: false
+      - key: CRM_CRE_PASSWORD
+        sync: false

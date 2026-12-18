@@ -1,0 +1,21 @@
+# Confidential Workshop Exports & Local Databases (NEVER commit to GitHub)
+*.XLSX
+*.xlsx
+*.csv
+*.pdf
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Python & Node artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+frontend/node_modules/
+frontend/dist/
+.DS_Store
+Thumbs.db
