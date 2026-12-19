@@ -1,22 +1,54 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
 import { BucketBadge, CallStatusBadge, PhoneActionCell } from "../components/Badges";
 
+function getIstToday() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+}
+
+function loadRoiPrefs(campId) {
+  try {
+    const raw = localStorage.getItem(`crm_roi_prefs_${campId || "default"}`);
+    return raw ? JSON.parse(raw) : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveRoiPrefs(campId, prefs) {
+  try {
+    localStorage.setItem(`crm_roi_prefs_${campId || "default"}`, JSON.stringify(prefs));
+  } catch (_) {}
+}
+
 export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
-  const [startDate, setStartDate] = useState(activeCampaign?.start_date || new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()));
-  const [endDate, setEndDate] = useState(activeCampaign?.end_date || "2026-12-31");
-  const [buckets, setBuckets] = useState("ALL");
-  const [limit, setLimit] = useState(50);
-  const [excludeDays, setExcludeDays] = useState(7);
-  const [bundleByOwner, setBundleByOwner] = useState(true);
+  const initPrefs = loadRoiPrefs(activeCampaign?.id);
+  const [startDate, setStartDate] = useState(initPrefs.startDate || activeCampaign?.start_date || getIstToday());
+  const [endDate, setEndDate] = useState(initPrefs.endDate || activeCampaign?.end_date || getIstToday());
+  const [buckets, setBuckets] = useState(initPrefs.buckets || "ALL");
+  const [limit, setLimit] = useState(initPrefs.limit || 50);
+  const [excludeDays, setExcludeDays] = useState(initPrefs.excludeDays ?? 7);
+  const [bundleByOwner, setBundleByOwner] = useState(initPrefs.bundleByOwner ?? true);
   const [data, setData] = useState({ items: [] });
   const [loading, setLoading] = useState(true);
+  const lastCampIdRef = useRef(activeCampaign?.id);
 
   useEffect(() => {
-    if (activeCampaign?.start_date) setStartDate(activeCampaign.start_date);
-    if (activeCampaign?.end_date) setEndDate(activeCampaign.end_date);
-  }, [activeCampaign?.id, activeCampaign?.start_date, activeCampaign?.end_date]);
+    if (!activeCampaign?.id || activeCampaign.id === lastCampIdRef.current) return;
+    lastCampIdRef.current = activeCampaign.id;
+    const p = loadRoiPrefs(activeCampaign.id);
+    setStartDate(p.startDate || activeCampaign.start_date || getIstToday());
+    setEndDate(p.endDate || activeCampaign.end_date || getIstToday());
+    setBuckets(p.buckets || "ALL");
+    setLimit(p.limit || 50);
+    setExcludeDays(p.excludeDays ?? 7);
+    setBundleByOwner(p.bundleByOwner ?? true);
+  }, [activeCampaign?.id]);
+
+  useEffect(() => {
+    saveRoiPrefs(activeCampaign?.id, { startDate, endDate, buckets, limit, excludeDays, bundleByOwner });
+  }, [activeCampaign?.id, startDate, endDate, buckets, limit, excludeDays, bundleByOwner]);
 
   useEffect(() => {
     setLoading(true);
@@ -50,11 +82,30 @@ export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick,
         <div className="flex flex-wrap items-end gap-3">
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Date</label>
-            <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+            <input
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                const v = e.target.value;
+                setStartDate(v);
+                if (v && endDate && v > endDate) setEndDate(v);
+              }}
+              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+            />
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Date</label>
-            <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+            <input
+              type="date"
+              value={endDate}
+              min={startDate}
+              onChange={(e) => {
+                const v = e.target.value;
+                setEndDate(v);
+                if (v && startDate && v < startDate) setStartDate(v);
+              }}
+              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+            />
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Bucket Focus</label>

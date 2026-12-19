@@ -1,34 +1,98 @@
-import React, { useEffect, useState } from "react";
-import { Download, Target } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Download, Target, CheckCircle2 } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
 import { BucketBadge, CallStatusBadge, PhoneActionCell } from "../components/Badges";
 
-export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
-  const [startDate, setStartDate] = useState(activeCampaign?.start_date || new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()));
-  const [endDate, setEndDate] = useState(activeCampaign?.end_date || "2026-12-25");
-  const [dailyCap, setDailyCap] = useState(activeCampaign?.daily_cap || 20);
+function getIstToday() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+}
+
+function loadOptPrefs(campId) {
+  try {
+    const raw = localStorage.getItem(`crm_opt_prefs_${campId || "default"}`);
+    return raw ? JSON.parse(raw) : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveOptPrefs(campId, prefs) {
+  try {
+    localStorage.setItem(`crm_opt_prefs_${campId || "default"}`, JSON.stringify(prefs));
+  } catch (_) {}
+}
+
+export default function CampaignOptimizerPage({ activeCampaign, onCampaignUpdated, onSelectVehicle, onBlacklist, refreshTick }) {
+  const initPrefs = loadOptPrefs(activeCampaign?.id);
+  const [startDate, setStartDate] = useState(activeCampaign?.start_date || getIstToday());
+  const [endDate, setEndDate] = useState(activeCampaign?.end_date || getIstToday());
+  const [dailyCapInput, setDailyCapInput] = useState(String(activeCampaign?.daily_cap || 20));
   const [focus, setFocus] = useState(activeCampaign?.focus || "balanced");
-  const [includeSundays, setIncludeSundays] = useState(true);
-  const [bundleByOwner, setBundleByOwner] = useState(true);
-  const [selectedDay, setSelectedDay] = useState(1);
+  const [includeSundays, setIncludeSundays] = useState(initPrefs.includeSundays ?? true);
+  const [bundleByOwner, setBundleByOwner] = useState(initPrefs.bundleByOwner ?? true);
+  const [selectedDay, setSelectedDay] = useState(initPrefs.selectedDay || 1);
   const [data, setData] = useState({ schedule: [], items: [] });
   const [loading, setLoading] = useState(true);
+  const [saveState, setSaveState] = useState(""); // "" | "saving" | "saved" | "error"
+  const dirtyRef = useRef(false);
+  const lastCampIdRef = useRef(activeCampaign?.id);
+
+  const clampedCap = Math.max(1, Math.min(200, Number(dailyCapInput) || 20));
+
+  // Sync only when switching to a different campaign
+  useEffect(() => {
+    if (!activeCampaign?.id || activeCampaign.id === lastCampIdRef.current) return;
+    lastCampIdRef.current = activeCampaign.id;
+    dirtyRef.current = false;
+    setSaveState("");
+    const p = loadOptPrefs(activeCampaign.id);
+    setStartDate(activeCampaign.start_date || getIstToday());
+    setEndDate(activeCampaign.end_date || getIstToday());
+    setDailyCapInput(String(activeCampaign.daily_cap || 20));
+    setFocus(activeCampaign.focus || "balanced");
+    setIncludeSundays(p.includeSundays ?? true);
+    setBundleByOwner(p.bundleByOwner ?? true);
+    setSelectedDay(p.selectedDay || 1);
+  }, [activeCampaign?.id]);
+
+  // Persist UI preferences per campaign locally
+  useEffect(() => {
+    saveOptPrefs(activeCampaign?.id, { includeSundays, bundleByOwner, selectedDay });
+  }, [activeCampaign?.id, includeSundays, bundleByOwner, selectedDay]);
+
+  // Debounced auto-save of campaign dates / call cap / focus to backend + Neon
+  useEffect(() => {
+    if (!dirtyRef.current || !activeCampaign?.id) return;
+    if (!startDate || !endDate || endDate < startDate) return;
+    setSaveState("saving");
+    const timer = setTimeout(() => {
+      api
+        .updateCampaign(activeCampaign.id, {
+          start_date: startDate,
+          end_date: endDate,
+          daily_cap: clampedCap,
+          focus,
+        })
+        .then((res) => {
+          dirtyRef.current = false;
+          setSaveState("saved");
+          if (res?.campaign && onCampaignUpdated) {
+            onCampaignUpdated(res.campaign);
+          }
+        })
+        .catch(() => setSaveState("error"));
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [startDate, endDate, clampedCap, focus, activeCampaign?.id]);
 
   useEffect(() => {
-    if (!activeCampaign) return;
-    if (activeCampaign.start_date) setStartDate(activeCampaign.start_date);
-    if (activeCampaign.end_date) setEndDate(activeCampaign.end_date);
-    if (activeCampaign.daily_cap) setDailyCap(activeCampaign.daily_cap);
-    if (activeCampaign.focus) setFocus(activeCampaign.focus);
-  }, [activeCampaign?.id, activeCampaign?.start_date, activeCampaign?.end_date, activeCampaign?.daily_cap, activeCampaign?.focus]);
-
-  useEffect(() => {
+    if (startDate && endDate && endDate < startDate) return;
     setLoading(true);
     api
       .campaignOptimizer({
         ...(startDate ? { start_date: startDate } : {}),
         ...(endDate ? { end_date: endDate } : {}),
-        daily_cap: dailyCap,
+        daily_cap: clampedCap,
         focus,
         include_sundays: includeSundays,
         bundle_by_owner: bundleByOwner,
@@ -36,21 +100,37 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
       })
       .then((res) => {
         setData(res);
-        setSelectedDay(1);
+        setSelectedDay((prev) => (res.schedule?.some((d) => d.day_num === prev) ? prev : 1));
       })
       .finally(() => setLoading(false));
-  }, [startDate, endDate, dailyCap, focus, includeSundays, bundleByOwner, refreshTick, activeCampaign?.id]);
+  }, [startDate, endDate, clampedCap, focus, includeSundays, bundleByOwner, refreshTick, activeCampaign?.id]);
 
   const activeDayObj = (data.schedule || []).find((d) => d.day_num === selectedDay) || data.schedule?.[0];
   const csvUrl = api.campaignOptimizerCsvUrl({
     ...(startDate ? { start_date: startDate } : {}),
     ...(endDate ? { end_date: endDate } : {}),
-    daily_cap: dailyCap,
+    daily_cap: clampedCap,
     focus,
     include_sundays: includeSundays,
     bundle_by_owner: bundleByOwner,
     ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
   });
+
+  function handleStartDateChange(val) {
+    dirtyRef.current = true;
+    setStartDate(val);
+    if (val && endDate && val > endDate) {
+      setEndDate(val);
+    }
+  }
+
+  function handleEndDateChange(val) {
+    dirtyRef.current = true;
+    setEndDate(val);
+    if (val && startDate && val < startDate) {
+      setStartDate(val);
+    }
+  }
 
   return (
     <div className="space-y-5">
@@ -58,29 +138,40 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
         <div className="flex flex-wrap items-end gap-3">
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Campaign Start Date</label>
-            <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+            <input type="date" value={startDate} onChange={(e) => handleStartDateChange(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Target Cutoff Date (e.g. Dec 25)</label>
-            <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+            <input type="date" value={endDate} min={startDate} onChange={(e) => handleEndDateChange(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Daily CRE Call Cap</label>
             <input
               type="number"
-              min={5}
-              max={100}
-              value={dailyCap}
-              onChange={(e) => setDailyCap(Math.max(5, Math.min(100, Number(e.target.value) || 20)))}
+              min={1}
+              max={200}
+              value={dailyCapInput}
+              onChange={(e) => {
+                dirtyRef.current = true;
+                setDailyCapInput(e.target.value);
+              }}
+              onBlur={() => setDailyCapInput(String(clampedCap))}
               className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
             />
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Campaign Focus</label>
-            <select value={focus} onChange={(e) => setFocus(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+            <select
+              value={focus}
+              onChange={(e) => {
+                dirtyRef.current = true;
+                setFocus(e.target.value);
+              }}
+              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+            >
               <option value="balanced">Max Conversions (All Priority)</option>
               <option value="retention">Retention + Parts Only (P1–P3)</option>
-              <option value="pm_major">PM Due & Major Overhaul</option>
+              <option value="pm_major">Paid PM Due & Major Overhaul (Excl. FS)</option>
               <option value="fs_conquest">Free Service + 25km Conquest (P4–P5)</option>
             </select>
           </div>
@@ -92,6 +183,17 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
             <input type="checkbox" checked={bundleByOwner} onChange={(e) => setBundleByOwner(e.target.checked)} />
             1-Call-Per-Owner Bundling
           </label>
+          {saveState === "saving" && (
+            <span className="text-[11px] text-slate-500 font-medium">Saving to campaign...</span>
+          )}
+          {saveState === "saved" && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-semibold">
+              <CheckCircle2 className="w-3.5 h-3.5" /> Saved to Campaign
+            </span>
+          )}
+          {saveState === "error" && (
+            <span className="text-[11px] text-rose-600 font-semibold">Failed to save settings</span>
+          )}
         </div>
 
         <a
@@ -105,7 +207,7 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
       {/* Campaign Summary KPIs */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="bg-white p-3.5 rounded-xl border border-slate-200">
-          <div className="text-xs text-slate-500">Campaign Slots ({data.num_days || 0} days × {dailyCap}/d)</div>
+          <div className="text-xs text-slate-500">Campaign Slots ({data.num_days || 0} days × {clampedCap}/d)</div>
           <div className="text-xl font-bold text-slate-900">{fmtNum(data.total_calls)} calls</div>
           {data.bundled_vehicles_covered > data.total_calls && (
             <div className="text-[11px] text-indigo-700 font-medium">Covers {fmtNum(data.bundled_vehicles_covered)} trucks via fleet bundling</div>

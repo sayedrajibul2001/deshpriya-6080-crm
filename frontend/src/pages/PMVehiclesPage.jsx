@@ -13,6 +13,7 @@ const TABS = [
 ];
 
 export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
+  const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
   const [tab, setTab] = useState("pm_due");
   const [segment, setSegment] = useState("ALL");
   const [search, setSearch] = useState("");
@@ -143,7 +144,7 @@ export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTi
                       <PMStatusBadge status={v.pm_status} />
                       {v.pm_status === "Dormant (>2yr)" ? (
                         <span className="text-[10px] text-slate-500">Verify odo</span>
-                      ) : v.predicted_next_pm_dt && v.predicted_next_pm_dt <= "2026-12-18" ? (
+                      ) : v.predicted_next_pm_dt && v.predicted_next_pm_dt <= todayIst ? (
                         <span className="text-[10px] font-semibold text-rose-700">Due Now (Overdue)</span>
                       ) : v.predicted_next_pm_dt ? (
                         <span className="text-[10px] text-slate-500">Next: {v.predicted_next_pm_dt}</span>

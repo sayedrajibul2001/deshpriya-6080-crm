@@ -229,7 +229,7 @@ def create_campaign(payload: CampaignCreatePayload, user: dict[str, Any] = Depen
                 name,
                 payload.start_date,
                 payload.end_date,
-                max(5, min(100, int(payload.daily_cap or 20))),
+                max(1, min(200, int(payload.daily_cap or 20))),
                 payload.focus or "balanced",
                 payload.offer_note,
                 user["username"],
@@ -251,7 +251,9 @@ def patch_campaign(campaign_id: int, payload: CampaignPatchPayload) -> dict[str,
         new_name = payload.name.strip() if payload.name else cur_data["name"]
         new_start = payload.start_date or cur_data["start_date"]
         new_end = payload.end_date or cur_data["end_date"]
-        new_cap = max(5, min(100, int(payload.daily_cap))) if payload.daily_cap else cur_data["daily_cap"]
+        if new_end < new_start:
+            raise HTTPException(status_code=400, detail="End date must be on or after start date")
+        new_cap = max(1, min(200, int(payload.daily_cap))) if payload.daily_cap else cur_data["daily_cap"]
         new_focus = payload.focus or cur_data["focus"]
         new_status = payload.status if payload.status in ("active", "completed", "archived") else cur_data["status"]
         new_note = payload.offer_note if payload.offer_note is not None else cur_data["offer_note"]
@@ -986,7 +988,7 @@ def best_roi_export_csv(
 def campaign_optimizer(
     start_date: str | None = Query(None),
     end_date: str | None = Query(None),
-    daily_cap: int = Query(20, ge=5, le=100),
+    daily_cap: int = Query(20, ge=1, le=200),
     focus: str = Query("balanced"),
     include_sundays: bool = Query(True),
     bundle_by_owner: bool = Query(True),
@@ -1000,7 +1002,7 @@ def campaign_optimizer(
 def campaign_optimizer_export_csv(
     start_date: str | None = Query(None),
     end_date: str | None = Query(None),
-    daily_cap: int = Query(20, ge=5, le=100),
+    daily_cap: int = Query(20, ge=1, le=200),
     focus: str = Query("balanced"),
     include_sundays: bool = Query(True),
     bundle_by_owner: bool = Query(True),

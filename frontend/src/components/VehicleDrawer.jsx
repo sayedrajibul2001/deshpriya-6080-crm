@@ -15,11 +15,18 @@ const OUTCOMES = [
   "Not Reachable",
 ];
 
-export default function VehicleDrawer({ vehKey, activeCampaign, cres = [], onClose, onSaved, onBlacklist }) {
+export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cres = [], onClose, onSaved, onBlacklist }) {
+  const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+  const creOptions = cres.length ? cres : ["Sefali", "Mukesh", "Dinesh"];
+  const matchedCre = creOptions.find(
+    (c) => currentUser?.display_name && c.toLowerCase() === currentUser.display_name.toLowerCase()
+  );
+  const defaultCre = matchedCre || creOptions[0];
+
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [lang, setLang] = useState("en");
-  const [creName, setCreName] = useState(cres[0] || "Sefali");
+  const [creName, setCreName] = useState(defaultCre);
   const [outcome, setOutcome] = useState("Booked");
   const [competitor, setCompetitor] = useState("");
   const [odo, setOdo] = useState("");
@@ -32,6 +39,12 @@ export default function VehicleDrawer({ vehKey, activeCampaign, cres = [], onClo
     if (!vehKey) return;
     setLoading(true);
     setSavedMsg("");
+    setOutcome("Booked");
+    setCompetitor("");
+    setOdo("");
+    setCbDate("");
+    setNotes("");
+    setCreName(defaultCre);
     api
       .vehicleDetail(vehKey, activeCampaign?.id)
       .then((res) => setData(res))
@@ -233,7 +246,7 @@ export default function VehicleDrawer({ vehKey, activeCampaign, cres = [], onClo
                   Predicted Next PM:{" "}
                   {v.pm_status === "Dormant (>2yr)" ? (
                     <b className="text-slate-500">Dormant (&gt;2yr — verify odo)</b>
-                  ) : v.predicted_next_pm_dt && v.predicted_next_pm_dt <= "2026-12-18" && (v.pm_status === "Overdue / Slipping" || v.pm_status === "Truly Churned (<2yr)" || v.pm_status === "PM Due Window") ? (
+                  ) : v.predicted_next_pm_dt && v.predicted_next_pm_dt <= todayIst && (v.pm_status === "Overdue / Slipping" || v.pm_status === "Truly Churned (<2yr)" || v.pm_status === "PM Due Window") ? (
                     <b className="text-rose-700">Due Now (Overdue)</b>
                   ) : (
                     <b>{v.predicted_next_pm_dt || "N/A"}</b>

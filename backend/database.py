@@ -446,13 +446,17 @@ def init_db(db_path: Path | str = DB_PATH) -> None:
         # Seed default active campaign if none exist
         camp_cnt = conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0]
         if camp_cnt == 0:
+            from datetime import datetime, timedelta
+            from backend.whatsapp import get_ist_today
+            today_ist = get_ist_today()
+            end_ist = (datetime.strptime(today_ist, "%Y-%m-%d") + timedelta(days=14)).strftime("%Y-%m-%d")
             conn.execute(
                 """
                 INSERT INTO campaigns(name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at)
                 VALUES (
                     'Dec 2026 Year-End Service Camp',
-                    '2026-12-18',
-                    '2026-12-31',
+                    ?,
+                    ?,
                     20,
                     'balanced',
                     'active',
@@ -460,7 +464,8 @@ def init_db(db_path: Path | str = DB_PATH) -> None:
                     'system',
                     datetime('now')
                 )
-                """
+                """,
+                (today_ist, end_ist),
             )
 
         for phone, reason in SUGGESTED_STAFF_PHONES:

@@ -42,7 +42,22 @@ export default function App() {
     }
   });
 
-  const [activeTab, setActiveTab] = useState("dashboard");
+  const [activeTab, setActiveTabState] = useState(() => {
+    try {
+      const saved = localStorage.getItem("crm_active_tab");
+      return saved && TITLES[saved] ? saved : "dashboard";
+    } catch (_) {
+      return "dashboard";
+    }
+  });
+
+  function setActiveTab(tab) {
+    const valid = TITLES[tab] ? tab : "dashboard";
+    setActiveTabState(valid);
+    try {
+      localStorage.setItem("crm_active_tab", valid);
+    } catch (_) {}
+  }
   const [queueBucket, setQueueBucket] = useState("P1");
   const [selectedVehKey, setSelectedVehKey] = useState(null);
   const [showUpload, setShowUpload] = useState(false);
@@ -73,11 +88,35 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!currentUser) return;
+    api
+      .campaigns()
+      .then((res) => {
+        const list = res.items || [];
+        setActiveCampaign((prev) => {
+          if (!prev?.id) return prev;
+          const fresh = list.find((c) => c.id === prev.id);
+          if (fresh) {
+            try {
+              localStorage.setItem("crm_active_campaign", JSON.stringify(fresh));
+            } catch (_) {}
+            return fresh;
+          }
+          try {
+            localStorage.removeItem("crm_active_campaign");
+          } catch (_) {}
+          return null;
+        });
+      })
+      .catch(() => {});
+  }, [currentUser]);
+
+  useEffect(() => {
     if (!currentUser || !activeCampaign) return;
     api.dashboard(activeCampaign.id).then((d) => {
       setMeta({ ist_lock: d.ist_lock, blacklist: d.blacklist || {}, cres: d.cres || [] });
     });
-  }, [currentUser, activeCampaign, refreshTick]);
+  }, [currentUser, activeCampaign?.id, refreshTick]);
 
   useEffect(() => {
     if (globalQ.trim().length < 2) {
@@ -109,6 +148,14 @@ export default function App() {
   function handleNavigate(tab, bucket) {
     setActiveTab(tab);
     if (bucket) setQueueBucket(bucket);
+  }
+
+  function updateActiveCampaign(camp) {
+    if (!camp) return;
+    setActiveCampaign(camp);
+    try {
+      localStorage.setItem("crm_active_campaign", JSON.stringify(camp));
+    } catch (_) {}
   }
 
   function selectCampaign(camp) {
@@ -293,6 +340,7 @@ export default function App() {
           {activeTab === "campaign_opt" && (
             <CampaignOptimizerPage
               activeCampaign={activeCampaign}
+              onCampaignUpdated={updateActiveCampaign}
               onSelectVehicle={setSelectedVehKey}
               onBlacklist={handleQuickBlacklist}
               refreshTick={refreshTick}
@@ -314,6 +362,7 @@ export default function App() {
         <VehicleDrawer
           vehKey={selectedVehKey}
           activeCampaign={activeCampaign}
+          currentUser={currentUser}
           cres={meta.cres}
           onClose={() => setSelectedVehKey(null)}
           onSaved={triggerRefresh}

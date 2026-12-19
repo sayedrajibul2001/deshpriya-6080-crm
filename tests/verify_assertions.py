@@ -181,6 +181,37 @@ def run_all_assertions() -> None:
         assert r_adp.status_code == 200 and "bucket_weights" in r_adp.json()["adaptive"]
         print("[PASS] 9e2. Adaptive Bayesian insights endpoint OK")
 
+        # 9e3. Strict Paid PM & Major Overhaul focus excludes FS-1/2/3, P4, and cold non-6080 trucks + daily revenue sums cleanly
+        r_pm_opt = client.get("/api/call-lists/campaign-optimizer?focus=pm_major&daily_cap=30")
+        assert r_pm_opt.status_code == 200
+        pm_opt = r_pm_opt.json()
+        pm_items = pm_opt["items"]
+        assert len(pm_items) > 0, "Expected eligible Paid PM & Major Overhaul vehicles"
+        assert all(it.get("next_fs_stage") is None for it in pm_items), "FS vehicle leaked into pm_major campaign optimizer!"
+        assert all(it.get("priority_bucket") != "P4" for it in pm_items), "P4 Free Service bucket leaked into pm_major!"
+        assert all(it.get("is_6080_vehicle") == 1 for it in pm_items), "Non-6080 cold truck leaked into pm_major!"
+        day_rev_sum = sum(d["expected_revenue_inr"] for d in pm_opt["schedule"])
+        assert abs(day_rev_sum - pm_opt["expected_revenue_inr"]) <= len(pm_opt["schedule"]), (
+            f"Daily revenue sum {day_rev_sum} != total {pm_opt['expected_revenue_inr']}"
+        )
+        print(f"[PASS] 9e3. Strict Paid PM/Major optimizer OK (items={len(pm_items)}, 0 FS, 0 P4, 100% 6080, rev_sum={day_rev_sum})")
+
+        # 9e4. Campaign PATCH persists daily_cap & focus + PM Due tab excludes FS vehicles
+        r_c_list = client.get("/api/campaigns")
+        assert r_c_list.status_code == 200 and len(r_c_list.json().get("items", [])) >= 1
+        c1_orig = r_c_list.json()["items"][0]
+        r_patch = client.patch(f"/api/campaigns/{c1_orig['id']}", json={"daily_cap": 35, "focus": "pm_major"})
+        assert r_patch.status_code == 200
+        r_c_after = client.get("/api/campaigns").json()["items"]
+        c1_after = next(c for c in r_c_after if c["id"] == c1_orig["id"])
+        assert c1_after["daily_cap"] == 35 and c1_after["focus"] == "pm_major", f"PATCH did not persist: {c1_after}"
+        # Restore original settings
+        client.patch(f"/api/campaigns/{c1_orig['id']}", json={"daily_cap": c1_orig["daily_cap"], "focus": c1_orig["focus"]})
+        r_pm_due = client.get("/api/pm-vehicles?tab=pm_due&limit=500")
+        assert r_pm_due.status_code == 200
+        assert all(it.get("next_fs_stage") is None for it in r_pm_due.json()["items"]), "FS vehicle leaked into pm_due tab!"
+        print("[PASS] 9e4. Campaign PATCH persistence & PM Due tab FS-exclusion OK")
+
         r_rep = client.get("/api/reports/daily-whatsapp?mode=detailed")
         assert r_rep.status_code == 200 and "Deshpriya Engineering" in r_rep.json()["text"]
         ok_rep, rep_viol = validate_whatsapp_copy(r_rep.json()["text"], is_cng_ev_bus=False)

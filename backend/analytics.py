@@ -146,13 +146,13 @@ def get_pm_vehicles(
     """Return Preventive Maintenance workbench lists and counts."""
     base_where = ["is_vecv_oem = 0", "is_b2b_quarantined = 0", "is_6080_vehicle = 1"]
     tab_clauses = {
-        "pm_due": "pm_status = 'PM Due Window'",
-        "overdue": "pm_status = 'Overdue / Slipping'",
-        "major_overhaul": "major_overhaul_due = 1",
+        "pm_due": "pm_status = 'PM Due Window' AND next_fs_stage IS NULL",
+        "overdue": "pm_status = 'Overdue / Slipping' AND next_fs_stage IS NULL",
+        "major_overhaul": "major_overhaul_due = 1 AND next_fs_stage IS NULL",
         "engine_hours": "mileage_unit = 'H'",
         "churned": "pm_status = 'Truly Churned (<2yr)'",
         "warranty_cliff": "warranty_cliff_days IS NOT NULL",
-        "all": "pm_status IN ('PM Due Window', 'Overdue / Slipping', 'Truly Churned (<2yr)') OR major_overhaul_due = 1",
+        "all": "((pm_status IN ('PM Due Window', 'Overdue / Slipping') OR major_overhaul_due = 1) AND next_fs_stage IS NULL) OR pm_status = 'Truly Churned (<2yr)'",
     }
     where = list(base_where)
     where.append(tab_clauses.get(view_tab, tab_clauses["pm_due"]))
@@ -183,9 +183,9 @@ def get_pm_vehicles(
     counts_row = conn.execute(
         """
         SELECT
-            SUM(CASE WHEN pm_status='PM Due Window' THEN 1 ELSE 0 END) AS pm_due,
-            SUM(CASE WHEN pm_status='Overdue / Slipping' THEN 1 ELSE 0 END) AS overdue,
-            SUM(CASE WHEN major_overhaul_due=1 THEN 1 ELSE 0 END) AS major_overhaul,
+            SUM(CASE WHEN pm_status='PM Due Window' AND next_fs_stage IS NULL THEN 1 ELSE 0 END) AS pm_due,
+            SUM(CASE WHEN pm_status='Overdue / Slipping' AND next_fs_stage IS NULL THEN 1 ELSE 0 END) AS overdue,
+            SUM(CASE WHEN major_overhaul_due=1 AND next_fs_stage IS NULL THEN 1 ELSE 0 END) AS major_overhaul,
             SUM(CASE WHEN mileage_unit='H' THEN 1 ELSE 0 END) AS engine_hours,
             SUM(CASE WHEN pm_status='Truly Churned (<2yr)' THEN 1 ELSE 0 END) AS churned,
             SUM(CASE WHEN warranty_cliff_days IS NOT NULL THEN 1 ELSE 0 END) AS warranty_cliff
@@ -373,8 +373,29 @@ def get_best_roi_call_list(
     e_dt = end_date or _add_days(s_dt, 14)
 
     adaptive = compute_adaptive_weights(conn, campaign_id=campaign_id)
-    suppressed = get_cooldown_suppressed_vehicles(conn, today_ist, campaign_id=campaign_id)
     due_cb_keys = {r["veh_key"] for r in get_due_callbacks(conn, today_ist, campaign_id=campaign_id, limit=200)}
+    if exclude_called_days == 0:
+        suppressed = {
+            r["veh_key"]: "Vehicle Sold"
+            for r in conn.execute("SELECT DISTINCT veh_key FROM cre_outreach_log WHERE outcome = 'Vehicle Sold'").fetchall()
+        }
+    else:
+        suppressed = get_cooldown_suppressed_vehicles(conn, today_ist, campaign_id=campaign_id)
+        cutoff_called = _add_days(today_ist, -exclude_called_days)
+        if campaign_id is not None:
+            recent_rows = conn.execute(
+                "SELECT DISTINCT veh_key FROM cre_outreach_log WHERE campaign_id = ? AND call_date >= ?",
+                (campaign_id, cutoff_called),
+            ).fetchall()
+        else:
+            recent_rows = conn.execute(
+                "SELECT DISTINCT veh_key FROM cre_outreach_log WHERE call_date >= ?",
+                (cutoff_called,),
+            ).fetchall()
+        for rr in recent_rows:
+            rvk = rr["veh_key"]
+            if rvk not in due_cb_keys and rvk not in suppressed:
+                suppressed[rvk] = f"Called within {exclude_called_days}d"
 
     fs_cutoff = _add_days(e_dt, 14)
     walkaway_cutoff = _add_days(SNAPSHOT_DATE, -30)
@@ -498,7 +519,7 @@ def get_campaign_conversion_optimizer(
     if not campaign_days:
         campaign_days = [d1.strftime("%Y-%m-%d")]
 
-    total_slots = len(campaign_days) * max(1, min(100, daily_cap))
+    total_slots = len(campaign_days) * max(1, min(200, daily_cap))
 
     fs_cutoff = _add_days(e_dt, 14)
     walkaway_cutoff = _add_days(SNAPSHOT_DATE, -30)
@@ -521,6 +542,9 @@ def get_campaign_conversion_optimizer(
     elif focus == "fs_conquest":
         where.append("priority_bucket IN ('P4', 'P5')")
     elif focus == "pm_major":
+        where.append("is_6080_vehicle = 1")
+        where.append("next_fs_stage IS NULL")
+        where.append("COALESCE(priority_bucket, '') != 'P4'")
         where.append("(pm_status IN ('PM Due Window', 'Overdue / Slipping') OR major_overhaul_due = 1)")
 
     rows = [
@@ -578,7 +602,7 @@ def get_campaign_conversion_optimizer(
             "call_date": cdate,
             "call_count": len(day_items),
             "expected_conversions": round(sum(x["conversion_prob"] for x in day_items), 1),
-            "expected_revenue_inr": round(sum(x["expected_roi_inr"] for x in day_items)),
+            "expected_revenue_inr": round(sum(x.get("fleet_bundle_roi_inr", x["expected_roi_inr"]) for x in day_items)),
             "items": day_items,
         })
 
