@@ -25,10 +25,19 @@ const NAV_ITEMS = [
   { id: "security", label: "Users & Security", icon: ShieldCheck },
 ];
 
-export default function Sidebar({ activeTab, setActiveTab, pendingBlacklistCount, onOpenUpload, currentUser, onLogout }) {
+export default function Sidebar({
+  activeTab,
+  setActiveTab,
+  pendingBlacklistCount,
+  onOpenUpload,
+  currentUser,
+  onLogout,
+  activeCampaign,
+  onSwitchCampaign,
+}) {
   return (
     <aside className="w-64 shrink-0 bg-slate-900 text-slate-100 flex flex-col min-h-screen">
-      <div className="p-4 border-b border-slate-800">
+      <div className="p-4 border-b border-slate-800 space-y-2.5">
         <div className="flex items-center gap-2.5">
           <div className="w-9 h-9 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white text-sm">
             6080
@@ -38,6 +47,21 @@ export default function Sidebar({ activeTab, setActiveTab, pendingBlacklistCount
             <div className="text-[11px] text-slate-400">Eicher PRO CRM • NH-116</div>
           </div>
         </div>
+        {activeCampaign && (
+          <button
+            onClick={onSwitchCampaign}
+            className="w-full text-left px-2.5 py-2 rounded-lg bg-indigo-950/80 border border-indigo-700/60 hover:bg-indigo-900/80 transition"
+          >
+            <div className="text-[10px] uppercase tracking-wide text-indigo-300 font-semibold flex justify-between">
+              <span>Active Campaign</span>
+              <span className="underline">Switch</span>
+            </div>
+            <div className="text-xs font-semibold text-white truncate mt-0.5">{activeCampaign.name}</div>
+            <div className="text-[10px] text-indigo-200/80">
+              {activeCampaign.start_date} → {activeCampaign.end_date}
+            </div>
+          </button>
+        )}
       </div>
 
       <nav className="flex-1 p-3 space-y-1">

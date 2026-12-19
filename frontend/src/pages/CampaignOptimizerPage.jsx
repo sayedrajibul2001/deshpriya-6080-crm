@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { Download, Target } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
-import { BucketBadge, PhoneActionCell } from "../components/Badges";
+import { BucketBadge, CallStatusBadge, PhoneActionCell } from "../components/Badges";
 
-export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, refreshTick }) {
-  const [startDate, setStartDate] = useState("2026-12-18");
-  const [endDate, setEndDate] = useState("2026-12-25");
-  const [dailyCap, setDailyCap] = useState(20);
-  const [focus, setFocus] = useState("balanced");
+export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
+  const [startDate, setStartDate] = useState(activeCampaign?.start_date || new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()));
+  const [endDate, setEndDate] = useState(activeCampaign?.end_date || "2026-12-25");
+  const [dailyCap, setDailyCap] = useState(activeCampaign?.daily_cap || 20);
+  const [focus, setFocus] = useState(activeCampaign?.focus || "balanced");
   const [includeSundays, setIncludeSundays] = useState(true);
   const [bundleByOwner, setBundleByOwner] = useState(true);
   const [selectedDay, setSelectedDay] = useState(1);
@@ -15,31 +15,41 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (!activeCampaign) return;
+    if (activeCampaign.start_date) setStartDate(activeCampaign.start_date);
+    if (activeCampaign.end_date) setEndDate(activeCampaign.end_date);
+    if (activeCampaign.daily_cap) setDailyCap(activeCampaign.daily_cap);
+    if (activeCampaign.focus) setFocus(activeCampaign.focus);
+  }, [activeCampaign?.id, activeCampaign?.start_date, activeCampaign?.end_date, activeCampaign?.daily_cap, activeCampaign?.focus]);
+
+  useEffect(() => {
     setLoading(true);
     api
       .campaignOptimizer({
-        start_date: startDate,
-        end_date: endDate,
+        ...(startDate ? { start_date: startDate } : {}),
+        ...(endDate ? { end_date: endDate } : {}),
         daily_cap: dailyCap,
         focus,
         include_sundays: includeSundays,
         bundle_by_owner: bundleByOwner,
+        ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
       })
       .then((res) => {
         setData(res);
         setSelectedDay(1);
       })
       .finally(() => setLoading(false));
-  }, [startDate, endDate, dailyCap, focus, includeSundays, bundleByOwner, refreshTick]);
+  }, [startDate, endDate, dailyCap, focus, includeSundays, bundleByOwner, refreshTick, activeCampaign?.id]);
 
   const activeDayObj = (data.schedule || []).find((d) => d.day_num === selectedDay) || data.schedule?.[0];
   const csvUrl = api.campaignOptimizerCsvUrl({
-    start_date: startDate,
-    end_date: endDate,
+    ...(startDate ? { start_date: startDate } : {}),
+    ...(endDate ? { end_date: endDate } : {}),
     daily_cap: dailyCap,
     focus,
     include_sundays: includeSundays,
     bundle_by_owner: bundleByOwner,
+    ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
   });
 
   return (
@@ -160,11 +170,12 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
               <th className="px-3 py-2.5">Why High Conversion</th>
               <th className="px-3 py-2.5 text-right">Conv Prob</th>
               <th className="px-3 py-2.5 text-right">Expected ₹</th>
+              <th className="px-3 py-2.5">Call Status</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {loading ? (
-              <tr><td colSpan={8} className="p-6 text-center text-slate-500">Optimizing campaign schedule...</td></tr>
+              <tr><td colSpan={9} className="p-6 text-center text-slate-500">Optimizing campaign schedule...</td></tr>
             ) : (activeDayObj?.items || []).map((v) => (
               <tr key={v.veh_key} onClick={() => onSelectVehicle(v.veh_key)} className="hover:bg-indigo-50/40 cursor-pointer">
                 <td className="px-3 py-2.5 font-mono text-slate-500">#{v.day_rank}</td>
@@ -189,6 +200,7 @@ export default function CampaignOptimizerPage({ onSelectVehicle, onBlacklist, re
                 <td className="px-3 py-2.5 max-w-[230px] truncate text-slate-700">{v.optimizer_reason}</td>
                 <td className="px-3 py-2.5 text-right font-bold text-emerald-700">{Math.round(v.conversion_prob * 100)}%</td>
                 <td className="px-3 py-2.5 text-right font-semibold text-indigo-700">{fmtINR(v.fleet_bundle_roi_inr || v.expected_roi_inr)}</td>
+                <td className="px-3 py-2.5"><CallStatusBadge vehicle={v} /></td>
               </tr>
             ))}
           </tbody>

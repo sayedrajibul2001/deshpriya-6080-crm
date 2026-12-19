@@ -54,10 +54,33 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   syncCloudSnapshot: () => req("/cloud/sync-snapshot", { method: "POST" }),
-  dashboard: () => req("/dashboard/summary"),
-  adaptiveInsights: () => req("/adaptive/insights"),
+  clock: () => req("/clock"),
+  campaigns: () => req("/campaigns"),
+  createCampaign: (payload) =>
+    req("/campaigns", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  updateCampaign: (id, payload) =>
+    req(`/campaigns/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  deleteCampaign: (id) => req(`/campaigns/${id}`, { method: "DELETE" }),
+  backupJsonUrl: () => "/api/backup/export-json",
+  backupDbUrl: () => "/api/backup/export-db",
+  restoreBackup: async (file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req("/backup/restore", { method: "POST", body: fd });
+  },
+  dashboard: (campaignId) => req(`/dashboard/summary${campaignId ? `?campaign_id=${campaignId}` : ""}`),
+  adaptiveInsights: (campaignId) => req(`/adaptive/insights${campaignId ? `?campaign_id=${campaignId}` : ""}`),
   searchVehicles: (q) => req(`/vehicles/search?q=${encodeURIComponent(q)}`),
-  vehicleDetail: (vehKey) => req(`/vehicles/${encodeURIComponent(vehKey)}`),
+  vehicleDetail: (vehKey, campaignId) =>
+    req(`/vehicles/${encodeURIComponent(vehKey)}${campaignId ? `?campaign_id=${campaignId}` : ""}`),
   queue: (bucket, params = {}) => {
     const sp = new URLSearchParams(params);
     return req(`/queues/${encodeURIComponent(bucket)}?${sp.toString()}`);

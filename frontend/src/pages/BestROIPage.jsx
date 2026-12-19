@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { Download } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
-import { BucketBadge, PhoneActionCell } from "../components/Badges";
+import { BucketBadge, CallStatusBadge, PhoneActionCell } from "../components/Badges";
 
-export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick }) {
-  const [startDate, setStartDate] = useState("2026-12-18");
-  const [endDate, setEndDate] = useState("2026-12-31");
+export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
+  const [startDate, setStartDate] = useState(activeCampaign?.start_date || new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()));
+  const [endDate, setEndDate] = useState(activeCampaign?.end_date || "2026-12-31");
   const [buckets, setBuckets] = useState("ALL");
   const [limit, setLimit] = useState(50);
   const [excludeDays, setExcludeDays] = useState(7);
@@ -14,27 +14,34 @@ export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick 
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (activeCampaign?.start_date) setStartDate(activeCampaign.start_date);
+    if (activeCampaign?.end_date) setEndDate(activeCampaign.end_date);
+  }, [activeCampaign?.id, activeCampaign?.start_date, activeCampaign?.end_date]);
+
+  useEffect(() => {
     setLoading(true);
     api
       .bestROI({
-        start_date: startDate,
-        end_date: endDate,
+        ...(startDate ? { start_date: startDate } : {}),
+        ...(endDate ? { end_date: endDate } : {}),
         buckets,
         exclude_called_days: excludeDays,
         limit,
         bundle_by_owner: bundleByOwner,
+        ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
       })
       .then(setData)
       .finally(() => setLoading(false));
-  }, [startDate, endDate, buckets, limit, excludeDays, bundleByOwner, refreshTick]);
+  }, [startDate, endDate, buckets, limit, excludeDays, bundleByOwner, refreshTick, activeCampaign?.id]);
 
   const exportUrl = api.bestROICsvUrl({
-    start_date: startDate,
-    end_date: endDate,
+    ...(startDate ? { start_date: startDate } : {}),
+    ...(endDate ? { end_date: endDate } : {}),
     buckets,
     exclude_called_days: excludeDays,
     limit,
     bundle_by_owner: bundleByOwner,
+    ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
   });
 
   return (
@@ -123,11 +130,12 @@ export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick 
               <th className="px-3 py-2.5 text-right">Conv Prob</th>
               <th className="px-3 py-2.5 text-right">Est Ticket</th>
               <th className="px-3 py-2.5 text-right">Expected ROI ₹</th>
+              <th className="px-3 py-2.5">Call Status</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {loading ? (
-              <tr><td colSpan={9} className="p-6 text-center text-slate-500">Computing Best ROI list...</td></tr>
+              <tr><td colSpan={10} className="p-6 text-center text-slate-500">Computing Best ROI list...</td></tr>
             ) : data.items.map((v, idx) => (
               <tr key={v.veh_key} onClick={() => onSelectVehicle(v.veh_key)} className="hover:bg-indigo-50/40 cursor-pointer">
                 <td className="px-3 py-2.5 text-slate-400 font-mono">{idx + 1}</td>
@@ -153,6 +161,7 @@ export default function BestROIPage({ onSelectVehicle, onBlacklist, refreshTick 
                 <td className="px-3 py-2.5 text-right font-semibold text-slate-700">{Math.round(v.conversion_prob * 100)}%</td>
                 <td className="px-3 py-2.5 text-right text-slate-600">{fmtINR(v.fleet_bundle_est_inr || v.est_ticket_inr)}</td>
                 <td className="px-3 py-2.5 text-right font-bold text-emerald-700">{fmtINR(v.fleet_bundle_roi_inr || v.expected_roi_inr)}</td>
+                <td className="px-3 py-2.5"><CallStatusBadge vehicle={v} /></td>
               </tr>
             ))}
           </tbody>

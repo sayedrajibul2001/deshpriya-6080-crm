@@ -11,6 +11,7 @@ from backend.cloud_sync import (
     ensure_cloud_schema,
     push_db_snapshot_to_cloud,
     sync_blacklist_to_cloud,
+    sync_campaign_to_cloud,
     sync_disposition_to_cloud,
     sync_user_to_cloud,
 )
@@ -37,6 +38,7 @@ def main() -> None:
     init_db(DB_PATH)
     with db_session(DB_PATH) as conn:
         seed_default_users(conn)
+        camps = [r["id"] for r in conn.execute("SELECT id FROM campaigns").fetchall()]
         users = [r["username"] for r in conn.execute("SELECT username FROM users").fetchall()]
         disps = [r["id"] for r in conn.execute("SELECT id FROM cre_outreach_log").fetchall()]
         bls = [r["phone_e164"] for r in conn.execute("SELECT phone_e164 FROM phone_blacklist").fetchall()]
@@ -45,6 +47,8 @@ def main() -> None:
     snap_res = push_db_snapshot_to_cloud(DB_PATH)
 
     with db_session(DB_PATH) as conn:
+        for c in camps:
+            sync_campaign_to_cloud(conn, c)
         for u in users:
             sync_user_to_cloud(conn, u)
         for d in disps:
@@ -55,6 +59,7 @@ def main() -> None:
     print(json.dumps({
         "status": "seeded_successfully",
         **snap_res,
+        "campaigns_synced": len(camps),
         "users_synced": len(users),
         "dispositions_synced": len(disps),
         "blacklist_synced": len(bls),

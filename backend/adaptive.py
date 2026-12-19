@@ -14,6 +14,7 @@ from backend.schedules import (
     get_major_interval_km,
     get_pm_interval_km,
 )
+from backend.whatsapp import get_ist_today
 
 
 def _parse_dt(s: str | None) -> datetime | None:
@@ -37,19 +38,29 @@ def _add_days(d: str, days: float | int) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
-def compute_adaptive_weights(conn: sqlite3.Connection) -> dict[str, Any]:
+def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None = None) -> dict[str, Any]:
     """Compute Beta-Binomial Empirical Bayes conversion adjustments per bucket from real outcomes."""
     prior_alpha = 6.0
     prior_beta = 14.0
     prior_mean = prior_alpha / (prior_alpha + prior_beta)  # 0.30 baseline
     prior_logit = math.log(prior_mean / (1.0 - prior_mean))
 
-    rows = conn.execute(
-        """
-        SELECT bucket, cre_name, outcome, competitor_name, verified_conversion_jc_no, recovered_revenue_inr
-        FROM cre_outreach_log
-        """
-    ).fetchall()
+    if campaign_id is not None:
+        rows = conn.execute(
+            """
+            SELECT bucket, cre_name, outcome, competitor_name, verified_conversion_jc_no, recovered_revenue_inr
+            FROM cre_outreach_log
+            WHERE campaign_id = ?
+            """,
+            (campaign_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT bucket, cre_name, outcome, competitor_name, verified_conversion_jc_no, recovered_revenue_inr
+            FROM cre_outreach_log
+            """
+        ).fetchall()
 
     b_stats: dict[str, dict[str, Any]] = {
         b: {"calls": 0, "reached": 0, "successes": 0, "booked": 0, "verified": 0, "revenue": 0.0}
@@ -121,54 +132,102 @@ def compute_adaptive_weights(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def get_due_callbacks(conn: sqlite3.Connection, as_of_date: str = SNAPSHOT_DATE, limit: int = 25) -> list[dict[str, Any]]:
-    """Return vehicles whose latest disposition is Callback Scheduled with callback_date <= as_of_date."""
+def get_due_callbacks(
+    conn: sqlite3.Connection,
+    as_of_date: str | None = None,
+    campaign_id: int | None = None,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Return vehicles whose latest disposition (in active campaign) is Callback Scheduled with callback_date <= as_of_date."""
+    ref_dt = as_of_date or get_ist_today()
+    params: list[Any] = []
+    camp_sql = ""
+    if campaign_id is not None:
+        camp_sql = "WHERE o.campaign_id = ?"
+        params.append(campaign_id)
+
     rows = conn.execute(
-        """
-        SELECT v.veh_key, v.chassis_no, v.reg_no, v.customer_name, v.model, v.priority_bucket,
-               v.owner_phone, v.driver_phone, v.est_ticket_inr, v.last_call_date, v.last_callback_date,
-               v.action_reason
-        FROM vehicles_master v
-        WHERE v.is_vecv_oem = 0 AND v.is_b2b_quarantined = 0
-          AND v.last_disposition = 'Callback Scheduled'
-          AND v.last_callback_date IS NOT NULL
-          AND v.last_callback_date <= ?
-          AND (v.owner_phone IS NOT NULL OR v.driver_phone IS NOT NULL)
-        ORDER BY v.last_callback_date ASC, v.est_ticket_inr DESC
-        LIMIT ?
-        """,
-        (as_of_date, limit),
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_cooldown_suppressed_vehicles(conn: sqlite3.Connection, as_of_date: str = SNAPSHOT_DATE) -> dict[str, str]:
-    """Return veh_key -> suppression reason based on call-fatigue & outcome cooldown rules."""
-    suppressed: dict[str, str] = {}
-    logs_by_veh: dict[str, list[dict[str, Any]]] = defaultdict(list)
-
-    for r in conn.execute(
-        """
-        SELECT o.veh_key, o.call_date, o.outcome, o.callback_date, v.owner_phone, v.driver_phone
+        f"""
+        SELECT o.veh_key, o.call_date, o.outcome, o.callback_date, o.notes, o.cre_name, o.contact_phone,
+               v.chassis_no, v.reg_no, v.customer_name, v.model, v.priority_bucket,
+               v.owner_phone, v.driver_phone, v.est_ticket_inr, v.action_reason
         FROM cre_outreach_log o
         JOIN vehicles_master v ON o.veh_key = v.veh_key
+        {camp_sql}
         ORDER BY o.call_date DESC, o.id DESC
-        """
+        """,
+        params,
+    ).fetchall()
+
+    latest_by_veh: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        vk = r["veh_key"]
+        if vk not in latest_by_veh:
+            latest_by_veh[vk] = dict(r)
+
+    due: list[dict[str, Any]] = []
+    for vk, item in latest_by_veh.items():
+        if item["outcome"] == "Callback Scheduled" and item.get("callback_date") and item["callback_date"] <= ref_dt:
+            if item.get("owner_phone") or item.get("driver_phone"):
+                item["last_call_date"] = item["call_date"]
+                item["last_callback_date"] = item["callback_date"]
+                due.append(item)
+
+    due.sort(key=lambda x: (x.get("callback_date") or "", -(x.get("est_ticket_inr") or 0)))
+    return due[:limit]
+
+
+def get_cooldown_suppressed_vehicles(
+    conn: sqlite3.Connection,
+    as_of_date: str | None = None,
+    campaign_id: int | None = None,
+) -> dict[str, str]:
+    """Return veh_key -> suppression reason. Vehicle Sold is global; other cooldowns scope to campaign_id + phone."""
+    ref_dt = as_of_date or get_ist_today()
+    suppressed: dict[str, str] = {}
+
+    # 1. Global permanent suppression for Vehicle Sold across ALL campaigns
+    for r in conn.execute("SELECT DISTINCT veh_key FROM cre_outreach_log WHERE outcome = 'Vehicle Sold'").fetchall():
+        suppressed[r["veh_key"]] = "Vehicle Sold"
+
+    # 2. Fetch campaign-scoped outreach logs
+    params: list[Any] = []
+    camp_sql = ""
+    if campaign_id is not None:
+        camp_sql = "WHERE o.campaign_id = ?"
+        params.append(campaign_id)
+
+    logs_by_veh: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    phone_latest: dict[str, dict[str, Any]] = {}
+    for r in conn.execute(
+        f"""
+        SELECT o.veh_key, o.call_date, o.outcome, o.callback_date, o.contact_phone,
+               v.owner_phone, v.driver_phone
+        FROM cre_outreach_log o
+        JOIN vehicles_master v ON o.veh_key = v.veh_key
+        {camp_sql}
+        ORDER BY o.call_date DESC, o.id DESC
+        """,
+        params,
     ).fetchall():
-        logs_by_veh[r["veh_key"]].append(dict(r))
+        d = dict(r)
+        logs_by_veh[d["veh_key"]].append(d)
+        ph = d.get("contact_phone") or d.get("owner_phone") or d.get("driver_phone")
+        if ph and ph not in phone_latest:
+            phone_latest[ph] = d
 
     for vk, logs in logs_by_veh.items():
+        if vk in suppressed:
+            continue
         latest = logs[0]
         out = latest["outcome"]
         cdate = latest["call_date"]
-        age = _days_between(cdate, as_of_date)
+        age = _days_between(cdate, ref_dt)
         age = age if age is not None else 999
 
-        if out == "Vehicle Sold":
-            suppressed[vk] = "Vehicle Sold"
-        elif out == "Booked" and age <= 30:
+        if out == "Booked" and age <= 30:
             suppressed[vk] = f"Already Booked ({cdate})"
-        elif out == "Callback Scheduled" and latest.get("callback_date") and latest["callback_date"] > as_of_date:
+        elif out == "Callback Scheduled" and latest.get("callback_date") and latest["callback_date"] > ref_dt:
             suppressed[vk] = f"Scheduled for {latest['callback_date']}"
         elif out.startswith("Servicing Elsewhere") and age <= 45:
             suppressed[vk] = f"Competitor cooldown ({age}d ago)"
@@ -178,12 +237,131 @@ def get_cooldown_suppressed_vehicles(conn: sqlite3.Connection, as_of_date: str =
             recent_nr = sum(
                 1
                 for lg in logs[:4]
-                if lg["outcome"] == "Not Reachable" and (_days_between(lg["call_date"], as_of_date) or 999) <= 30
+                if lg["outcome"] == "Not Reachable" and (_days_between(lg["call_date"], ref_dt) or 999) <= 30
             )
             if age <= 3 or recent_nr >= 3:
                 suppressed[vk] = f"Not Reachable cooldown ({recent_nr}x)"
 
+    # 3. Also suppress sibling vehicles sharing a phone already Booked / future Callback in this campaign
+    active_phone_blocks = {
+        ph: info
+        for ph, info in phone_latest.items()
+        if (info["outcome"] == "Booked" and (_days_between(info["call_date"], ref_dt) or 999) <= 30)
+        or (info["outcome"] == "Callback Scheduled" and info.get("callback_date") and info["callback_date"] > ref_dt)
+    }
+    if active_phone_blocks:
+        ph_list = list(active_phone_blocks.keys())
+        placeholders = ",".join("?" for _ in ph_list)
+        for vr in conn.execute(
+            f"SELECT veh_key, owner_phone, driver_phone FROM vehicles_master WHERE owner_phone IN ({placeholders}) OR driver_phone IN ({placeholders})",
+            [*ph_list, *ph_list],
+        ).fetchall():
+            vk = vr["veh_key"]
+            if vk in suppressed:
+                continue
+            hit = active_phone_blocks.get(vr["owner_phone"]) or active_phone_blocks.get(vr["driver_phone"])
+            if hit:
+                if hit["outcome"] == "Booked":
+                    suppressed[vk] = f"Phone already Booked ({hit['call_date']})"
+                else:
+                    suppressed[vk] = f"Phone callback on {hit['callback_date']}"
+
     return suppressed
+
+
+def enrich_with_campaign_status(
+    conn: sqlite3.Connection,
+    items: list[dict[str, Any]],
+    campaign_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Attach system-wide call status & remarks for both veh_key and contact_phone inside the active campaign."""
+    if not items:
+        return items
+
+    sold_vehs = {
+        r["veh_key"]
+        for r in conn.execute("SELECT DISTINCT veh_key FROM cre_outreach_log WHERE outcome = 'Vehicle Sold'").fetchall()
+    }
+
+    params: list[Any] = []
+    camp_sql = ""
+    if campaign_id is not None:
+        camp_sql = "WHERE campaign_id = ?"
+        params.append(campaign_id)
+
+    by_veh: dict[str, dict[str, Any]] = {}
+    veh_counts: dict[str, int] = defaultdict(int)
+    by_phone: dict[str, dict[str, Any]] = {}
+    phone_counts: dict[str, int] = defaultdict(int)
+
+    for r in conn.execute(
+        f"""
+        SELECT veh_key, contact_phone, call_date, cre_name, outcome, callback_date, notes,
+               verified_conversion_jc_no, recovered_revenue_inr
+        FROM cre_outreach_log
+        {camp_sql}
+        ORDER BY call_date DESC, id DESC
+        """,
+        params,
+    ).fetchall():
+        d = dict(r)
+        vk = d["veh_key"]
+        veh_counts[vk] += 1
+        if vk not in by_veh:
+            by_veh[vk] = d
+        ph = d.get("contact_phone")
+        if ph:
+            phone_counts[ph] += 1
+            if ph not in by_phone:
+                by_phone[ph] = d
+
+    for item in items:
+        vk = item.get("veh_key")
+        ph = item.get("target_phone") or item.get("owner_phone") or item.get("driver_phone")
+        op = item.get("owner_phone")
+        dp = item.get("driver_phone")
+
+        v_hit = by_veh.get(vk)
+        p_hit = by_phone.get(ph) or by_phone.get(op) or by_phone.get(dp)
+
+        if v_hit:
+            item["campaign_outcome"] = v_hit["outcome"]
+            item["campaign_notes"] = v_hit["notes"]
+            item["campaign_call_date"] = v_hit["call_date"]
+            item["campaign_cre_name"] = v_hit["cre_name"]
+            item["campaign_callback_date"] = v_hit["callback_date"]
+            item["campaign_verified_jc"] = v_hit["verified_conversion_jc_no"]
+            item["campaign_status_scope"] = "vehicle"
+            item["campaign_call_count"] = veh_counts[vk]
+        elif p_hit:
+            item["campaign_outcome"] = p_hit["outcome"]
+            item["campaign_notes"] = p_hit["notes"]
+            item["campaign_call_date"] = p_hit["call_date"]
+            item["campaign_cre_name"] = p_hit["cre_name"]
+            item["campaign_callback_date"] = p_hit["callback_date"]
+            item["campaign_verified_jc"] = p_hit["verified_conversion_jc_no"]
+            item["campaign_status_scope"] = "phone"
+            item["campaign_call_count"] = phone_counts.get(p_hit.get("contact_phone"), 1)
+        elif vk in sold_vehs:
+            item["campaign_outcome"] = "Vehicle Sold"
+            item["campaign_notes"] = "Marked sold in previous campaign"
+            item["campaign_call_date"] = None
+            item["campaign_cre_name"] = None
+            item["campaign_callback_date"] = None
+            item["campaign_verified_jc"] = None
+            item["campaign_status_scope"] = "global_sold"
+            item["campaign_call_count"] = 0
+        else:
+            item["campaign_outcome"] = None
+            item["campaign_notes"] = None
+            item["campaign_call_date"] = None
+            item["campaign_cre_name"] = None
+            item["campaign_callback_date"] = None
+            item["campaign_verified_jc"] = None
+            item["campaign_status_scope"] = None
+            item["campaign_call_count"] = 0
+
+    return items
 
 
 def recalibrate_vehicle_on_odometer(

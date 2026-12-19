@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import io
+import json
 from pathlib import Path
 import shutil
+import sqlite3
+import tempfile
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -26,16 +30,19 @@ from backend.auth import (
 )
 from backend.cloud_sync import (
     delete_blacklist_from_cloud,
+    delete_campaign_from_cloud,
     is_cloud_enabled,
     push_db_snapshot_to_cloud,
     restore_from_cloud_on_startup,
     sync_blacklist_to_cloud,
+    sync_campaign_to_cloud,
     sync_disposition_to_cloud,
     sync_entity_merge_to_cloud,
     sync_user_to_cloud,
 )
 from backend.adaptive import (
     compute_adaptive_weights,
+    enrich_with_campaign_status,
     get_cooldown_suppressed_vehicles,
     get_due_callbacks,
     recalibrate_vehicle_on_odometer,
@@ -61,6 +68,7 @@ from backend.whatsapp import (
     export_whatsapp_csv,
     generate_daily_authority_report,
     get_ist_lock_status,
+    get_ist_today,
     render_template,
 )
 
@@ -78,6 +86,8 @@ app.add_middleware(
 class DispositionPayload(BaseModel):
     veh_key: str
     cre_name: str
+    campaign_id: int | None = None
+    contact_phone: str | None = None
     bucket: str | None = None
     outcome: str
     competitor_name: str | None = None
@@ -85,6 +95,25 @@ class DispositionPayload(BaseModel):
     callback_date: str | None = None
     notes: str | None = None
     call_date: str | None = None
+
+
+class CampaignCreatePayload(BaseModel):
+    name: str
+    start_date: str
+    end_date: str
+    daily_cap: int = 20
+    focus: str = "balanced"
+    offer_note: str | None = "Free Checkup + 5% off Parts & 10% off Labor on servicing"
+
+
+class CampaignPatchPayload(BaseModel):
+    name: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    daily_cap: int | None = None
+    focus: str | None = None
+    status: str | None = None  # 'active' | 'completed' | 'archived'
+    offer_note: str | None = None
 
 
 class BlacklistPayload(BaseModel):
@@ -139,7 +168,115 @@ def _on_startup() -> None:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "dealer_code": "6080", "cloud_sync": is_cloud_enabled()}
+    return {"status": "ok", "dealer_code": "6080", "cloud_sync": is_cloud_enabled(), "clock": get_ist_lock_status()}
+
+
+@protected_router.get("/api/clock")
+def live_clock() -> dict[str, Any]:
+    return get_ist_lock_status()
+
+
+@protected_router.get("/api/campaigns")
+def list_campaigns() -> dict[str, Any]:
+    today = get_ist_today()
+    with db_session(DB_PATH) as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM campaigns
+                ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, id DESC
+                """
+            ).fetchall()
+        ]
+        for c in rows:
+            cid = c["id"]
+            st = conn.execute(
+                """
+                SELECT COUNT(*) AS total_calls,
+                       COUNT(DISTINCT COALESCE(contact_phone, veh_key)) AS unique_contacts_called,
+                       SUM(CASE WHEN outcome = 'Booked' THEN 1 ELSE 0 END) AS booked_count,
+                       SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
+                       COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
+                FROM cre_outreach_log
+                WHERE campaign_id = ?
+                """,
+                (cid,),
+            ).fetchone()
+            c["total_calls"] = st["total_calls"] or 0
+            c["unique_contacts_called"] = st["unique_contacts_called"] or 0
+            c["booked_count"] = st["booked_count"] or 0
+            c["verified_conversions"] = st["verified_conversions"] or 0
+            c["recovered_revenue_inr"] = round(st["recovered_revenue_inr"] or 0.0, 2)
+            c["callbacks_due"] = len(get_due_callbacks(conn, today, campaign_id=cid, limit=100))
+    return {"items": rows, "today_ist": today}
+
+
+@protected_router.post("/api/campaigns")
+def create_campaign(payload: CampaignCreatePayload, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Campaign name is required")
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=400, detail="End date must be on or after start date")
+    with db_session(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO campaigns(name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, 'active', ?, ?, datetime('now'))
+            """,
+            (
+                name,
+                payload.start_date,
+                payload.end_date,
+                max(5, min(100, int(payload.daily_cap or 20))),
+                payload.focus or "balanced",
+                payload.offer_note,
+                user["username"],
+            ),
+        )
+        cid = int(cur.lastrowid)
+        sync_campaign_to_cloud(conn, cid)
+        row = dict(conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone())
+    return {"status": "created", "campaign": row}
+
+
+@protected_router.patch("/api/campaigns/{campaign_id}")
+def patch_campaign(campaign_id: int, payload: CampaignPatchPayload) -> dict[str, Any]:
+    with db_session(DB_PATH) as conn:
+        row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        cur_data = dict(row)
+        new_name = payload.name.strip() if payload.name else cur_data["name"]
+        new_start = payload.start_date or cur_data["start_date"]
+        new_end = payload.end_date or cur_data["end_date"]
+        new_cap = max(5, min(100, int(payload.daily_cap))) if payload.daily_cap else cur_data["daily_cap"]
+        new_focus = payload.focus or cur_data["focus"]
+        new_status = payload.status if payload.status in ("active", "completed", "archived") else cur_data["status"]
+        new_note = payload.offer_note if payload.offer_note is not None else cur_data["offer_note"]
+        conn.execute(
+            """
+            UPDATE campaigns
+            SET name=?, start_date=?, end_date=?, daily_cap=?, focus=?, status=?, offer_note=?
+            WHERE id=?
+            """,
+            (new_name, new_start, new_end, new_cap, new_focus, new_status, new_note, campaign_id),
+        )
+        sync_campaign_to_cloud(conn, campaign_id)
+        updated = dict(conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone())
+    return {"status": "updated", "campaign": updated}
+
+
+@app.delete("/api/campaigns/{campaign_id}")
+def delete_campaign(campaign_id: int, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    with db_session(DB_PATH) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0]
+        if total <= 1:
+            raise HTTPException(status_code=400, detail="Cannot delete the only remaining campaign")
+        conn.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
+        delete_campaign_from_cloud(campaign_id)
+    return {"status": "deleted", "id": campaign_id}
 
 
 @app.post("/api/auth/login")
@@ -271,8 +408,196 @@ def manual_cloud_snapshot(_admin: dict[str, Any] = Depends(require_admin)) -> di
     return push_db_snapshot_to_cloud(DB_PATH)
 
 
+@app.get("/api/backup/export-json")
+def export_backup_json(_admin: dict[str, Any] = Depends(require_admin)) -> Response:
+    """Export portable JSON operational backup (campaigns, call logs, blacklist, users, merges, settings)."""
+    today = get_ist_today()
+    with db_session(DB_PATH) as conn:
+        bundle = {
+            "format_version": 2,
+            "dealer_code": "6080",
+            "exported_at_ist": get_ist_lock_status()["ist_time_full"],
+            "campaigns": [dict(r) for r in conn.execute("SELECT * FROM campaigns ORDER BY id ASC").fetchall()],
+            "cre_outreach_log": [dict(r) for r in conn.execute("SELECT * FROM cre_outreach_log ORDER BY id ASC").fetchall()],
+            "phone_blacklist": [dict(r) for r in conn.execute("SELECT * FROM phone_blacklist").fetchall()],
+            "users": [dict(r) for r in conn.execute("SELECT * FROM users").fetchall()],
+            "entity_merge_candidates": [
+                dict(r) for r in conn.execute("SELECT * FROM entity_merge_candidates WHERE status != 'pending'").fetchall()
+            ],
+            "app_settings": [dict(r) for r in conn.execute("SELECT * FROM app_settings").fetchall()],
+        }
+    return Response(
+        content=json.dumps(bundle, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="deshpriya_6080_backup_{today}.json"'},
+    )
+
+
+@app.get("/api/backup/export-db")
+def export_backup_db(_admin: dict[str, Any] = Depends(require_admin)) -> Response:
+    """Safely checkpoint live SQLite DB via backup(), gzip, and download."""
+    today = get_ist_today()
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        src = sqlite3.connect(str(DB_PATH), timeout=30.0)
+        dst = sqlite3.connect(str(tmp_path))
+        src.backup(dst)
+        dst.close()
+        src.close()
+        gz_bytes = gzip.compress(tmp_path.read_bytes(), compresslevel=6)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return Response(
+        content=gz_bytes,
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="deshpriya_6080_full_db_{today}.db.gz"'},
+    )
+
+
+@app.post("/api/backup/restore")
+async def restore_backup(
+    file: UploadFile = File(...),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    """Restore from portable .json operational backup OR full .db.gz SQLite snapshot."""
+    raw = await file.read()
+    fname = (file.filename or "").lower()
+
+    if fname.endswith(".json"):
+        try:
+            bundle = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON backup file: {exc}")
+        if not isinstance(bundle, dict) or ("campaigns" not in bundle and "cre_outreach_log" not in bundle):
+            raise HTTPException(status_code=400, detail="Unrecognized backup JSON structure")
+
+        with db_session(DB_PATH) as conn:
+            c_restored = 0
+            for c in bundle.get("campaigns", []):
+                conn.execute(
+                    """
+                    INSERT INTO campaigns(id, name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name, start_date=excluded.start_date, end_date=excluded.end_date,
+                        daily_cap=excluded.daily_cap, focus=excluded.focus, status=excluded.status, offer_note=excluded.offer_note
+                    """,
+                    (
+                        c["id"], c["name"], c["start_date"], c["end_date"],
+                        c.get("daily_cap", 20), c.get("focus", "balanced"),
+                        c.get("status", "active"), c.get("offer_note"),
+                        c.get("created_by"), c.get("created_at") or "2026-12-18 00:00:00",
+                    ),
+                )
+                sync_campaign_to_cloud(conn, int(c["id"]))
+                c_restored += 1
+
+            d_restored = 0
+            for d in bundle.get("cre_outreach_log", []):
+                conn.execute(
+                    """
+                    INSERT INTO cre_outreach_log (
+                        id, veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
+                        competitor_name, actual_odometer_reported, callback_date, notes,
+                        verified_conversion_jc_no, verified_conversion_dt, recovered_revenue_inr, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        campaign_id=excluded.campaign_id, contact_phone=excluded.contact_phone,
+                        outcome=excluded.outcome, notes=excluded.notes, callback_date=excluded.callback_date,
+                        verified_conversion_jc_no=excluded.verified_conversion_jc_no,
+                        verified_conversion_dt=excluded.verified_conversion_dt,
+                        recovered_revenue_inr=excluded.recovered_revenue_inr
+                    """,
+                    (
+                        d["id"], d["veh_key"], d.get("chassis_no"), d.get("campaign_id"), d.get("contact_phone"),
+                        d["call_date"], d["cre_name"], d.get("bucket"), d["outcome"],
+                        d.get("competitor_name"), d.get("actual_odometer_reported"), d.get("callback_date"),
+                        d.get("notes"), d.get("verified_conversion_jc_no"), d.get("verified_conversion_dt"),
+                        d.get("recovered_revenue_inr", 0.0), d.get("created_at") or "2026-12-18 00:00:00",
+                    ),
+                )
+                sync_disposition_to_cloud(conn, int(d["id"]))
+                d_restored += 1
+
+            bl_restored = 0
+            for b in bundle.get("phone_blacklist", []):
+                conn.execute(
+                    """
+                    INSERT INTO phone_blacklist(phone_e164, status, reason, added_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(phone_e164) DO UPDATE SET
+                        status=excluded.status, reason=excluded.reason, added_by=excluded.added_by
+                    """,
+                    (b["phone_e164"], b["status"], b.get("reason"), b.get("added_by"), b.get("created_at") or "2026-12-18 00:00:00"),
+                )
+                sync_blacklist_to_cloud(conn, b["phone_e164"])
+                bl_restored += 1
+
+            u_restored = 0
+            for u in bundle.get("users", []):
+                conn.execute(
+                    """
+                    INSERT INTO users(username, display_name, role, password_hash, is_active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(username) DO UPDATE SET
+                        display_name=excluded.display_name, role=excluded.role,
+                        password_hash=excluded.password_hash, is_active=excluded.is_active
+                    """,
+                    (u["username"], u["display_name"], u["role"], u["password_hash"], u.get("is_active", 1), u.get("created_at") or "2026-12-18 00:00:00"),
+                )
+                sync_user_to_cloud(conn, u["username"])
+                u_restored += 1
+
+            refresh_after_blacklist_change(conn)
+            # Re-apply latest dispositions onto vehicles_master
+            seen_vks: set[str] = set()
+            for r in conn.execute("SELECT veh_key, call_date, outcome, callback_date FROM cre_outreach_log ORDER BY call_date DESC, id DESC").fetchall():
+                if r["veh_key"] not in seen_vks:
+                    seen_vks.add(r["veh_key"])
+                    conn.execute(
+                        "UPDATE vehicles_master SET last_call_date=?, last_disposition=?, last_callback_date=? WHERE veh_key=?",
+                        (r["call_date"], r["outcome"], r["callback_date"], r["veh_key"]),
+                    )
+        return {
+            "status": "restored_json",
+            "campaigns": c_restored,
+            "dispositions": d_restored,
+            "blacklist": bl_restored,
+            "users": u_restored,
+        }
+
+    elif fname.endswith(".db.gz") or fname.endswith(".gz") or fname.endswith(".db"):
+        db_bytes = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+        if not db_bytes.startswith(b"SQLite format 3\x00"):
+            raise HTTPException(status_code=400, detail="Uploaded file is not a valid SQLite database")
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp_path.write_bytes(db_bytes)
+        try:
+            chk = sqlite3.connect(str(tmp_path))
+            tbl = chk.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='vehicles_master'").fetchone()
+            chk.close()
+            if not tbl:
+                raise HTTPException(status_code=400, detail="Database is missing vehicles_master table")
+            # Remove stale WAL/SHM before replacing
+            for suffix in ("-wal", "-shm"):
+                p = Path(str(DB_PATH) + suffix)
+                if p.exists():
+                    p.unlink(missing_ok=True)
+            shutil.copy2(tmp_path, DB_PATH)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        init_db(DB_PATH)
+        cloud_res = push_db_snapshot_to_cloud(DB_PATH) if is_cloud_enabled() else {"cloud_enabled": False}
+        return {"status": "restored_db", "size_mb": round(len(db_bytes) / (1024 * 1024), 2), "cloud": cloud_res}
+    else:
+        raise HTTPException(status_code=400, detail="Upload a .json or .db.gz backup file")
+
+
 @protected_router.get("/api/dashboard/summary")
-def dashboard_summary() -> dict[str, Any]:
+def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
+    today = get_ist_today()
     with db_session(DB_PATH) as conn:
         counts = conn.execute(
             """
@@ -315,38 +640,68 @@ def dashboard_summary() -> dict[str, Any]:
             """
         ).fetchone()
 
-        outreach_row = conn.execute(
-            """
-            SELECT COUNT(*) AS total_calls,
-                   SUM(CASE WHEN outcome='Booked' THEN 1 ELSE 0 END) AS total_booked,
-                   SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
-                   COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
-            FROM cre_outreach_log
-            """
-        ).fetchone()
+        if campaign_id is not None:
+            outreach_row = conn.execute(
+                """
+                SELECT COUNT(*) AS total_calls,
+                       SUM(CASE WHEN outcome='Booked' THEN 1 ELSE 0 END) AS total_booked,
+                       SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
+                       COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
+                FROM cre_outreach_log
+                WHERE campaign_id = ?
+                """,
+                (campaign_id,),
+            ).fetchone()
+        else:
+            outreach_row = conn.execute(
+                """
+                SELECT COUNT(*) AS total_calls,
+                       SUM(CASE WHEN outcome='Booked' THEN 1 ELSE 0 END) AS total_booked,
+                       SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
+                       COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
+                FROM cre_outreach_log
+                """
+            ).fetchone()
 
         bl_pending = conn.execute("SELECT COUNT(*) FROM phone_blacklist WHERE status='suggested'").fetchone()[0]
         bl_active = conn.execute("SELECT COUNT(*) FROM phone_blacklist WHERE status='active'").fetchone()[0]
-        due_callbacks = get_due_callbacks(conn, SNAPSHOT_DATE, limit=15)
-        adaptive = compute_adaptive_weights(conn)
+        due_callbacks = get_due_callbacks(conn, today, campaign_id=campaign_id, limit=15)
+        adaptive = compute_adaptive_weights(conn, campaign_id=campaign_id)
         ingests = [
             dict(r)
             for r in conn.execute("SELECT source_name, rows_upserted, delta_rows, run_at, duration_sec FROM ingest_runs ORDER BY id DESC LIMIT 6").fetchall()
         ]
-        recent_convs = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT o.*, v.customer_name, v.reg_no, v.model
-                FROM cre_outreach_log o
-                LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
-                ORDER BY o.id DESC LIMIT 8
-                """
-            ).fetchall()
-        ]
+        if campaign_id is not None:
+            recent_convs = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT o.*, v.customer_name, v.reg_no, v.model
+                    FROM cre_outreach_log o
+                    LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
+                    WHERE o.campaign_id = ?
+                    ORDER BY o.id DESC LIMIT 8
+                    """,
+                    (campaign_id,),
+                ).fetchall()
+            ]
+        else:
+            recent_convs = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT o.*, v.customer_name, v.reg_no, v.model
+                    FROM cre_outreach_log o
+                    LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
+                    ORDER BY o.id DESC LIMIT 8
+                    """
+                ).fetchall()
+            ]
 
     return {
         "snapshot_date": SNAPSHOT_DATE,
+        "today_ist": today,
+        "campaign_id": campaign_id,
         "ist_lock": get_ist_lock_status(),
         "cres": DEFAULT_CRES,
         "kpis": dict(counts) if counts else {},
@@ -371,6 +726,7 @@ def list_queue(
     search: str = Query(""),
     parts_intercept_only: bool = Query(False),
     limit: int = Query(200, ge=1, le=1000),
+    campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     b = bucket.upper()
     where = ["is_vecv_oem = 0", "is_b2b_quarantined = 0"]
@@ -391,7 +747,16 @@ def list_queue(
         where.append("is_parts_only_leakage = 1")
     if cre_cap:
         where.append("(owner_phone IS NOT NULL OR driver_phone IS NOT NULL)")
-        where.append("(last_disposition IS NULL OR last_disposition NOT IN ('Booked', 'Vehicle Sold'))")
+        if campaign_id is not None:
+            where.append(
+                "(last_disposition IS NULL OR last_disposition != 'Vehicle Sold')"
+            )
+            where.append(
+                "veh_key NOT IN (SELECT veh_key FROM cre_outreach_log WHERE campaign_id = ? AND outcome = 'Booked')"
+            )
+            params.append(campaign_id)
+        else:
+            where.append("(last_disposition IS NULL OR last_disposition NOT IN ('Booked', 'Vehicle Sold'))")
     if search.strip():
         like = f"%{search.strip()}%"
         where.append("(chassis_no LIKE ? OR reg_no LIKE ? OR customer_name LIKE ? OR owner_phone LIKE ? OR driver_phone LIKE ?)")
@@ -407,7 +772,8 @@ def list_queue(
     with db_session(DB_PATH) as conn:
         rows = [dict(r) for r in conn.execute(sql, [*params, eff_limit]).fetchall()]
         total = conn.execute(f"SELECT COUNT(*) FROM vehicles_master WHERE {' AND '.join(where)}", params).fetchone()[0]
-    return {"bucket": b, "cre_cap": cre_cap, "total_matching": total, "count": len(rows), "items": rows}
+        enrich_with_campaign_status(conn, rows, campaign_id=campaign_id)
+    return {"bucket": b, "cre_cap": cre_cap, "campaign_id": campaign_id, "total_matching": total, "count": len(rows), "items": rows}
 
 
 @protected_router.get("/api/vehicles/search")
@@ -431,7 +797,7 @@ def global_vehicle_search(q: str = Query(..., min_length=2), limit: int = Query(
 
 
 @protected_router.get("/api/vehicles/{veh_key}")
-def vehicle_detail(veh_key: str) -> dict[str, Any]:
+def vehicle_detail(veh_key: str, campaign_id: int | None = Query(None)) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
         row = conn.execute("SELECT * FROM vehicles_master WHERE veh_key = ? OR chassis_no = ?", (veh_key, veh_key)).fetchone()
         if not row:
@@ -463,10 +829,36 @@ def vehicle_detail(veh_key: str) -> dict[str, Any]:
         outreach = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM cre_outreach_log WHERE veh_key = ? ORDER BY call_date DESC, id DESC LIMIT 20",
+                """
+                SELECT o.*, c.name AS campaign_name
+                FROM cre_outreach_log o
+                LEFT JOIN campaigns c ON o.campaign_id = c.id
+                WHERE o.veh_key = ?
+                ORDER BY o.call_date DESC, o.id DESC LIMIT 25
+                """,
                 (v["veh_key"],),
             ).fetchall()
         ]
+        # Fetch sibling-truck calls sharing the same phone in the active campaign
+        phone_campaign_history: list[dict[str, Any]] = []
+        v_phones = [p for p in (v.get("owner_phone"), v.get("driver_phone")) if p]
+        if v_phones:
+            ph_qs = ",".join("?" for _ in v_phones)
+            if campaign_id is not None:
+                phone_campaign_history = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"""
+                        SELECT o.*, vm.reg_no AS sibling_reg_no
+                        FROM cre_outreach_log o
+                        LEFT JOIN vehicles_master vm ON o.veh_key = vm.veh_key
+                        WHERE o.campaign_id = ? AND o.contact_phone IN ({ph_qs})
+                        ORDER BY o.call_date DESC, o.id DESC LIMIT 20
+                        """,
+                        [campaign_id, *v_phones],
+                    ).fetchall()
+                ]
+        enrich_with_campaign_status(conn, [v], campaign_id=campaign_id)
         fs_rec = conn.execute("SELECT * FROM free_service_opp WHERE chassis_no = ?", (ch,)).fetchone()
         tele_rec = conn.execute("SELECT * FROM telematics_unified WHERE chassis_no = ?", (ch,)).fetchone()
 
@@ -490,6 +882,7 @@ def vehicle_detail(veh_key: str) -> dict[str, Any]:
         "telematics": dict(tele_rec) if tele_rec else None,
         "oem_quote_items": oem_quote,
         "outreach_history": outreach,
+        "phone_campaign_history": phone_campaign_history,
         "whatsapp_previews": wa_previews,
     }
 
@@ -503,9 +896,10 @@ def predictable_fs(
     dealer_filter: str = Query("all"),
     search: str = Query(""),
     limit: int = Query(200, ge=1, le=1000),
+    campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
-        return get_predictable_next_fs(conn, start_date, end_date, stage, region, dealer_filter, search, limit)
+        return get_predictable_next_fs(conn, start_date, end_date, stage, region, dealer_filter, search, limit, campaign_id)
 
 
 @protected_router.get("/api/pm-vehicles")
@@ -515,9 +909,10 @@ def pm_vehicles(
     fuel: str = Query("ALL"),
     search: str = Query(""),
     limit: int = Query(200, ge=1, le=1000),
+    campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
-        res = get_pm_vehicles(conn, tab, segment, fuel, search, limit)
+        res = get_pm_vehicles(conn, tab, segment, fuel, search, limit, campaign_id)
         res["consumables_forecast_15d"] = get_consumables_forecast(conn, 15)
         return res
 
@@ -529,13 +924,15 @@ def consumables_forecast(days_ahead: int = Query(15, ge=1, le=60)) -> dict[str, 
 
 
 @protected_router.get("/api/adaptive/insights")
-def adaptive_insights() -> dict[str, Any]:
+def adaptive_insights(campaign_id: int | None = Query(None)) -> dict[str, Any]:
+    today = get_ist_today()
     with db_session(DB_PATH) as conn:
-        adaptive = compute_adaptive_weights(conn)
-        callbacks = get_due_callbacks(conn, SNAPSHOT_DATE, limit=30)
-        suppressed = get_cooldown_suppressed_vehicles(conn, SNAPSHOT_DATE)
+        adaptive = compute_adaptive_weights(conn, campaign_id=campaign_id)
+        callbacks = get_due_callbacks(conn, today, campaign_id=campaign_id, limit=30)
+        suppressed = get_cooldown_suppressed_vehicles(conn, today, campaign_id=campaign_id)
     return {
-        "as_of_date": SNAPSHOT_DATE,
+        "as_of_date": today,
+        "campaign_id": campaign_id,
         "adaptive": adaptive,
         "due_callbacks": callbacks,
         "suppressed_count": len(suppressed),
@@ -550,9 +947,10 @@ def best_roi_call_list(
     exclude_called_days: int = Query(7, ge=0, le=90),
     limit: int = Query(100, ge=5, le=500),
     bundle_by_owner: bool = Query(True),
+    campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
-        return get_best_roi_call_list(conn, start_date, end_date, buckets, exclude_called_days, limit, bundle_by_owner)
+        return get_best_roi_call_list(conn, start_date, end_date, buckets, exclude_called_days, limit, bundle_by_owner, campaign_id)
 
 
 @protected_router.get("/api/call-lists/best-roi/export")
@@ -563,15 +961,16 @@ def best_roi_export_csv(
     exclude_called_days: int = Query(7, ge=0, le=90),
     limit: int = Query(100, ge=5, le=500),
     bundle_by_owner: bool = Query(True),
+    campaign_id: int | None = Query(None),
 ) -> Response:
     with db_session(DB_PATH) as conn:
-        data = get_best_roi_call_list(conn, start_date, end_date, buckets, exclude_called_days, limit, bundle_by_owner)
+        data = get_best_roi_call_list(conn, start_date, end_date, buckets, exclude_called_days, limit, bundle_by_owner, campaign_id)
     buf = io.StringIO()
     cols = [
         "priority_bucket", "target_phone", "target_role", "reg_no", "chassis_no",
         "customer_name", "model", "fleet_bundle_count", "fleet_bundle_regs",
         "conversion_prob", "est_ticket_inr", "expected_roi_inr", "fleet_bundle_roi_inr",
-        "roi_trigger", "predicted_next_pm_dt", "predicted_next_fs_dt", "recommended_template",
+        "roi_trigger", "campaign_outcome", "campaign_notes", "predicted_next_pm_dt", "predicted_next_fs_dt", "recommended_template",
     ]
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
@@ -591,9 +990,10 @@ def campaign_optimizer(
     focus: str = Query("balanced"),
     include_sundays: bool = Query(True),
     bundle_by_owner: bool = Query(True),
+    campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
-        return get_campaign_conversion_optimizer(conn, start_date, end_date, daily_cap, focus, include_sundays, bundle_by_owner)
+        return get_campaign_conversion_optimizer(conn, start_date, end_date, daily_cap, focus, include_sundays, bundle_by_owner, campaign_id)
 
 
 @protected_router.get("/api/call-lists/campaign-optimizer/export")
@@ -604,16 +1004,17 @@ def campaign_optimizer_export_csv(
     focus: str = Query("balanced"),
     include_sundays: bool = Query(True),
     bundle_by_owner: bool = Query(True),
+    campaign_id: int | None = Query(None),
 ) -> Response:
     with db_session(DB_PATH) as conn:
-        data = get_campaign_conversion_optimizer(conn, start_date, end_date, daily_cap, focus, include_sundays, bundle_by_owner)
+        data = get_campaign_conversion_optimizer(conn, start_date, end_date, daily_cap, focus, include_sundays, bundle_by_owner, campaign_id)
     buf = io.StringIO()
     cols = [
         "campaign_day", "assigned_call_date", "day_rank", "priority_bucket",
         "target_phone", "target_role", "reg_no", "chassis_no", "customer_name",
         "model", "fleet_bundle_count", "fleet_bundle_regs",
         "conversion_prob", "est_ticket_inr", "expected_roi_inr", "fleet_bundle_roi_inr",
-        "optimizer_reason", "recommended_template",
+        "optimizer_reason", "campaign_outcome", "campaign_notes", "recommended_template",
     ]
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
@@ -627,7 +1028,7 @@ def campaign_optimizer_export_csv(
 
 @protected_router.post("/api/dispositions")
 def log_disposition(payload: DispositionPayload) -> dict[str, Any]:
-    cdate = payload.call_date or SNAPSHOT_DATE
+    cdate = payload.call_date or get_ist_today()
     recal: dict[str, Any] = {}
     with db_session(DB_PATH) as conn:
         vm = conn.execute(
@@ -637,16 +1038,24 @@ def log_disposition(payload: DispositionPayload) -> dict[str, Any]:
         if not vm:
             raise HTTPException(status_code=404, detail="Vehicle not found")
 
+        c_phone = payload.contact_phone or vm["owner_phone"] or vm["driver_phone"]
+        camp_id = payload.campaign_id
+        if camp_id is None:
+            def_camp = conn.execute("SELECT id FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1").fetchone()
+            camp_id = def_camp["id"] if def_camp else None
+
         cur = conn.execute(
             """
             INSERT INTO cre_outreach_log (
-                veh_key, chassis_no, call_date, cre_name, bucket, outcome,
+                veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
                 competitor_name, actual_odometer_reported, callback_date, notes, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
             """,
             (
                 vm["veh_key"],
                 vm["chassis_no"],
+                camp_id,
+                c_phone,
                 cdate,
                 payload.cre_name,
                 payload.bucket or vm["priority_bucket"],
@@ -668,7 +1077,7 @@ def log_disposition(payload: DispositionPayload) -> dict[str, Any]:
         if payload.actual_odometer_reported and payload.actual_odometer_reported > 0:
             recal = recalibrate_vehicle_on_odometer(conn, vm["veh_key"], payload.actual_odometer_reported, cdate)
         if payload.outcome == "Wrong Number":
-            bad_ph = vm["owner_phone"] or vm["driver_phone"]
+            bad_ph = c_phone
             if bad_ph:
                 conn.execute(
                     """
@@ -679,24 +1088,39 @@ def log_disposition(payload: DispositionPayload) -> dict[str, Any]:
                 )
                 sync_blacklist_to_cloud(conn, bad_ph)
         sync_disposition_to_cloud(conn, int(cur.lastrowid))
-    return {"status": "saved", "id": cur.lastrowid, "recalibrated": recal}
+    return {"status": "saved", "id": cur.lastrowid, "campaign_id": camp_id, "contact_phone": c_phone, "recalibrated": recal}
 
 
 @protected_router.get("/api/dispositions")
-def list_dispositions(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+def list_dispositions(limit: int = Query(100, ge=1, le=500), campaign_id: int | None = Query(None)) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT o.*, v.reg_no, v.customer_name, v.model
-                FROM cre_outreach_log o
-                LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
-                ORDER BY o.id DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-        ]
+        if campaign_id is not None:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT o.*, v.reg_no, v.customer_name, v.model
+                    FROM cre_outreach_log o
+                    LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
+                    WHERE o.campaign_id = ?
+                    ORDER BY o.id DESC LIMIT ?
+                    """,
+                    (campaign_id, limit),
+                ).fetchall()
+            ]
+        else:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT o.*, v.reg_no, v.customer_name, v.model
+                    FROM cre_outreach_log o
+                    LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
+                    ORDER BY o.id DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            ]
     return {"items": rows}
 
 
@@ -818,9 +1242,10 @@ def daily_whatsapp_report(
     report_date: str | None = Query(None),
     mode: str = Query("compact"),
     recipient_phone: str | None = Query(None),
+    campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
-        return generate_daily_authority_report(conn, report_date=report_date, mode=mode, recipient_phone=recipient_phone)
+        return generate_daily_authority_report(conn, report_date=report_date, mode=mode, recipient_phone=recipient_phone, campaign_id=campaign_id)
 
 
 @protected_router.get("/api/entities")

@@ -53,10 +53,25 @@ CREATE TABLE IF NOT EXISTS cloud_users (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS cloud_campaigns (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    daily_cap INTEGER NOT NULL DEFAULT 20,
+    focus TEXT NOT NULL DEFAULT 'balanced',
+    status TEXT NOT NULL DEFAULT 'active',
+    offer_note TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS cloud_dispositions (
     id INTEGER PRIMARY KEY,
     veh_key TEXT NOT NULL,
     chassis_no TEXT,
+    campaign_id INTEGER,
+    contact_phone TEXT,
     call_date TEXT NOT NULL,
     cre_name TEXT NOT NULL,
     bucket TEXT,
@@ -70,6 +85,8 @@ CREATE TABLE IF NOT EXISTS cloud_dispositions (
     recovered_revenue_inr DOUBLE PRECISION DEFAULT 0.0,
     created_at TEXT NOT NULL
 );
+ALTER TABLE cloud_dispositions ADD COLUMN IF NOT EXISTS campaign_id INTEGER;
+ALTER TABLE cloud_dispositions ADD COLUMN IF NOT EXISTS contact_phone TEXT;
 
 CREATE TABLE IF NOT EXISTS cloud_blacklist (
     phone_e164 TEXT PRIMARY KEY,
@@ -169,13 +186,16 @@ def restore_from_cloud_on_startup(db_path: Path | str = DB_PATH) -> dict[str, An
 
             init_db(target)
 
-            # Replay live cloud users, dispositions, blacklist, and entity merges
+            # Replay live cloud campaigns, users, dispositions, blacklist, and entity merges
+            cur.execute("SELECT id, name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at FROM cloud_campaigns")
+            cloud_campaigns = cur.fetchall()
+
             cur.execute("SELECT username, display_name, role, password_hash, is_active, created_at FROM cloud_users")
             cloud_users = cur.fetchall()
 
             cur.execute(
                 """
-                SELECT id, veh_key, chassis_no, call_date, cre_name, bucket, outcome,
+                SELECT id, veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
                        competitor_name, actual_odometer_reported, callback_date, notes,
                        verified_conversion_jc_no, verified_conversion_dt, recovered_revenue_inr, created_at
                 FROM cloud_dispositions
@@ -190,6 +210,23 @@ def restore_from_cloud_on_startup(db_path: Path | str = DB_PATH) -> dict[str, An
             cloud_merges = cur.fetchall()
 
     with db_session(target) as conn:
+        if cloud_campaigns:
+            conn.executemany(
+                """
+                INSERT INTO campaigns(id, name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    start_date = excluded.start_date,
+                    end_date = excluded.end_date,
+                    daily_cap = excluded.daily_cap,
+                    focus = excluded.focus,
+                    status = excluded.status,
+                    offer_note = excluded.offer_note
+                """,
+                cloud_campaigns,
+            )
+
         if cloud_users:
             conn.executemany(
                 """
@@ -208,12 +245,15 @@ def restore_from_cloud_on_startup(db_path: Path | str = DB_PATH) -> dict[str, An
             conn.executemany(
                 """
                 INSERT INTO cre_outreach_log (
-                    id, veh_key, chassis_no, call_date, cre_name, bucket, outcome,
+                    id, veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
                     competitor_name, actual_odometer_reported, callback_date, notes,
                     verified_conversion_jc_no, verified_conversion_dt, recovered_revenue_inr, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    campaign_id = excluded.campaign_id,
+                    contact_phone = excluded.contact_phone,
                     outcome = excluded.outcome,
+                    notes = excluded.notes,
                     verified_conversion_jc_no = excluded.verified_conversion_jc_no,
                     verified_conversion_dt = excluded.verified_conversion_dt,
                     recovered_revenue_inr = excluded.recovered_revenue_inr
@@ -256,10 +296,49 @@ def restore_from_cloud_on_startup(db_path: Path | str = DB_PATH) -> dict[str, An
     return {
         "cloud_enabled": True,
         "restored_snapshot": restored_snapshot,
+        "replayed_campaigns": len(cloud_campaigns),
         "replayed_users": len(cloud_users),
         "replayed_dispositions": len(cloud_disps),
         "replayed_blacklist": len(cloud_bl),
     }
+
+
+def sync_campaign_to_cloud(conn: sqlite3.Connection, campaign_id: int) -> None:
+    if not is_cloud_enabled():
+        return
+    row = conn.execute(
+        "SELECT id, name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at FROM campaigns WHERE id = ?",
+        (campaign_id,),
+    ).fetchone()
+    if not row:
+        return
+    ensure_cloud_schema()
+    with _pg_connect() as pg:
+        with pg.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO cloud_campaigns(id, name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    start_date = EXCLUDED.start_date,
+                    end_date = EXCLUDED.end_date,
+                    daily_cap = EXCLUDED.daily_cap,
+                    focus = EXCLUDED.focus,
+                    status = EXCLUDED.status,
+                    offer_note = EXCLUDED.offer_note
+                """,
+                tuple(row),
+            )
+
+
+def delete_campaign_from_cloud(campaign_id: int) -> None:
+    if not is_cloud_enabled():
+        return
+    ensure_cloud_schema()
+    with _pg_connect() as pg:
+        with pg.cursor() as cur:
+            cur.execute("DELETE FROM cloud_campaigns WHERE id = %s", (campaign_id,))
 
 
 def sync_user_to_cloud(conn: sqlite3.Connection, username: str) -> None:
@@ -293,7 +372,7 @@ def sync_disposition_to_cloud(conn: sqlite3.Connection, disp_id: int) -> None:
         return
     row = conn.execute(
         """
-        SELECT id, veh_key, chassis_no, call_date, cre_name, bucket, outcome,
+        SELECT id, veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
                competitor_name, actual_odometer_reported, callback_date, notes,
                verified_conversion_jc_no, verified_conversion_dt, recovered_revenue_inr, created_at
         FROM cre_outreach_log WHERE id = ?
@@ -308,12 +387,15 @@ def sync_disposition_to_cloud(conn: sqlite3.Connection, disp_id: int) -> None:
             cur.execute(
                 """
                 INSERT INTO cloud_dispositions (
-                    id, veh_key, chassis_no, call_date, cre_name, bucket, outcome,
+                    id, veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
                     competitor_name, actual_odometer_reported, callback_date, notes,
                     verified_conversion_jc_no, verified_conversion_dt, recovered_revenue_inr, created_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
+                    campaign_id = EXCLUDED.campaign_id,
+                    contact_phone = EXCLUDED.contact_phone,
                     outcome = EXCLUDED.outcome,
+                    notes = EXCLUDED.notes,
                     verified_conversion_jc_no = EXCLUDED.verified_conversion_jc_no
                 """,
                 tuple(row),

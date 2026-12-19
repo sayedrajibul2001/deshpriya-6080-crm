@@ -8,11 +8,13 @@ from typing import Any
 
 from backend.adaptive import (
     compute_adaptive_weights,
+    enrich_with_campaign_status,
     get_cooldown_suppressed_vehicles,
     get_due_callbacks,
 )
 from backend.config import SNAPSHOT_DATE
 from backend.schedules import get_oem_lubricant_quote
+from backend.whatsapp import get_ist_today
 
 
 def _parse_date(s: str | None) -> datetime | None:
@@ -45,6 +47,7 @@ def get_predictable_next_fs(
     dealer_filter: str | None = None,
     search: str | None = None,
     limit: int = 200,
+    campaign_id: int | None = None,
 ) -> dict[str, Any]:
     """Return Predictable Next Free Service vehicles with date range and stage breakdown."""
     where = [
@@ -127,6 +130,7 @@ def get_predictable_next_fs(
         r["days_to_fs"] = dd
         r["fs_urgency"] = "Ready / Overdue" if (dd is not None and dd <= 0) else ("Imminent (<=15d)" if (dd is not None and dd <= 15) else "Upcoming")
 
+    enrich_with_campaign_status(conn, rows, campaign_id=campaign_id)
     return {"summary": summary, "count": len(rows), "items": rows}
 
 
@@ -137,6 +141,7 @@ def get_pm_vehicles(
     fuel: str | None = None,
     search: str | None = None,
     limit: int = 200,
+    campaign_id: int | None = None,
 ) -> dict[str, Any]:
     """Return Preventive Maintenance workbench lists and counts."""
     base_where = ["is_vecv_oem = 0", "is_b2b_quarantined = 0", "is_6080_vehicle = 1"]
@@ -189,6 +194,7 @@ def get_pm_vehicles(
         """
     ).fetchone()
 
+    enrich_with_campaign_status(conn, rows, campaign_id=campaign_id)
     return {
         "counts": dict(counts_row) if counts_row else {},
         "count": len(rows),
@@ -359,15 +365,16 @@ def get_best_roi_call_list(
     exclude_called_days: int = 7,
     limit: int = 100,
     bundle_by_owner: bool = True,
+    campaign_id: int | None = None,
 ) -> dict[str, Any]:
     """Return Best ROI Call List within selectable date range ranked by Expected ROI (INR)."""
-    s_dt = start_date or SNAPSHOT_DATE
+    today_ist = get_ist_today()
+    s_dt = start_date or today_ist
     e_dt = end_date or _add_days(s_dt, 14)
-    call_cutoff = _add_days(SNAPSHOT_DATE, -exclude_called_days) if exclude_called_days > 0 else None
 
-    adaptive = compute_adaptive_weights(conn)
-    suppressed = get_cooldown_suppressed_vehicles(conn, SNAPSHOT_DATE)
-    due_cb_keys = {r["veh_key"] for r in get_due_callbacks(conn, SNAPSHOT_DATE, limit=200)}
+    adaptive = compute_adaptive_weights(conn, campaign_id=campaign_id)
+    suppressed = get_cooldown_suppressed_vehicles(conn, today_ist, campaign_id=campaign_id)
+    due_cb_keys = {r["veh_key"] for r in get_due_callbacks(conn, today_ist, campaign_id=campaign_id, limit=200)}
 
     fs_cutoff = _add_days(e_dt, 14)
     walkaway_cutoff = _add_days(SNAPSHOT_DATE, -30)
@@ -376,7 +383,6 @@ def get_best_roi_call_list(
         "is_b2b_quarantined = 0",
         "priority_bucket IS NOT NULL",
         "(owner_phone IS NOT NULL OR driver_phone IS NOT NULL)",
-        "(last_disposition IS NULL OR last_disposition NOT IN ('Booked', 'Vehicle Sold'))",
         "COALESCE(pm_status, '') != 'Dormant (>2yr)'",
         """(
             (COALESCE(pm_status, '') != 'Truly Churned (<2yr)' AND (pm_cycle_ratio IS NULL OR pm_cycle_ratio <= 1.75))
@@ -392,9 +398,6 @@ def get_best_roi_call_list(
             placeholders = ",".join("?" for _ in b_list)
             where.append(f"priority_bucket IN ({placeholders})")
             params.extend(b_list)
-    if call_cutoff:
-        where.append("(last_call_date IS NULL OR last_call_date < ?)")
-        params.append(call_cutoff)
 
     # Date window filter: include vehicles whose predicted PM/FS/Warranty falls <= e_dt (or active P1/P2/Walkaway)
     where.append(
@@ -446,10 +449,12 @@ def get_best_roi_call_list(
 
     scored.sort(key=lambda x: (x.get("fleet_bundle_roi_inr", x["expected_roi_inr"]), x["conversion_prob"], x["ltv_6080_inr"] or 0), reverse=True)
     top = scored[:limit]
+    enrich_with_campaign_status(conn, top, campaign_id=campaign_id)
 
     return {
         "start_date": s_dt,
         "end_date": e_dt,
+        "campaign_id": campaign_id,
         "bundle_by_owner": bundle_by_owner,
         "suppressed_cooldown_count": len(suppressed),
         "total_eligible": len(scored),
@@ -469,18 +474,20 @@ def get_campaign_conversion_optimizer(
     focus: str = "balanced",
     include_sundays: bool = True,
     bundle_by_owner: bool = True,
+    campaign_id: int | None = None,
 ) -> dict[str, Any]:
     """Optimize a day-by-day call plan to maximize conversions before target campaign cutoff date."""
-    s_dt = start_date or SNAPSHOT_DATE
+    today_ist = get_ist_today()
+    s_dt = start_date or today_ist
     e_dt = end_date or _add_days(s_dt, 7)
-    d1 = _parse_date(s_dt) or datetime.strptime(SNAPSHOT_DATE, "%Y-%m-%d")
+    d1 = _parse_date(s_dt) or datetime.strptime(today_ist, "%Y-%m-%d")
     d2 = _parse_date(e_dt) or (d1 + timedelta(days=7))
     if d2 < d1:
         d2 = d1
 
-    adaptive = compute_adaptive_weights(conn)
-    suppressed = get_cooldown_suppressed_vehicles(conn, SNAPSHOT_DATE)
-    due_cb_keys = {r["veh_key"] for r in get_due_callbacks(conn, SNAPSHOT_DATE, limit=200)}
+    adaptive = compute_adaptive_weights(conn, campaign_id=campaign_id)
+    suppressed = get_cooldown_suppressed_vehicles(conn, today_ist, campaign_id=campaign_id)
+    due_cb_keys = {r["veh_key"] for r in get_due_callbacks(conn, today_ist, campaign_id=campaign_id, limit=200)}
 
     campaign_days: list[str] = []
     cur = d1
@@ -500,7 +507,6 @@ def get_campaign_conversion_optimizer(
         "is_b2b_quarantined = 0",
         "priority_bucket IS NOT NULL",
         "(owner_phone IS NOT NULL OR driver_phone IS NOT NULL)",
-        "(last_disposition IS NULL OR last_disposition NOT IN ('Booked', 'Vehicle Sold'))",
         "COALESCE(pm_status, '') != 'Dormant (>2yr)'",
         """(
             (COALESCE(pm_status, '') != 'Truly Churned (<2yr)' AND (pm_cycle_ratio IS NULL OR pm_cycle_ratio <= 1.75))
@@ -576,6 +582,7 @@ def get_campaign_conversion_optimizer(
             "items": day_items,
         })
 
+    enrich_with_campaign_status(conn, flat_items, campaign_id=campaign_id)
     by_bucket: dict[str, int] = {}
     for it in flat_items:
         b = it.get("priority_bucket") or "Other"
@@ -584,6 +591,7 @@ def get_campaign_conversion_optimizer(
     return {
         "start_date": s_dt,
         "end_date": e_dt,
+        "campaign_id": campaign_id,
         "bundle_by_owner": bundle_by_owner,
         "suppressed_cooldown_count": len(suppressed),
         "num_days": len(campaign_days),

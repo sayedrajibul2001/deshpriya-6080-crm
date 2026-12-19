@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { X, Phone, MessageSquare, ShieldBan, Wrench, CheckCircle2, ExternalLink } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
-import { BucketBadge, PMStatusBadge } from "./Badges";
+import { BucketBadge, CallStatusBadge, PMStatusBadge } from "./Badges";
 
 const OUTCOMES = [
   "Booked",
@@ -15,7 +15,7 @@ const OUTCOMES = [
   "Not Reachable",
 ];
 
-export default function VehicleDrawer({ vehKey, cres = [], onClose, onSaved, onBlacklist }) {
+export default function VehicleDrawer({ vehKey, activeCampaign, cres = [], onClose, onSaved, onBlacklist }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [lang, setLang] = useState("en");
@@ -33,11 +33,11 @@ export default function VehicleDrawer({ vehKey, cres = [], onClose, onSaved, onB
     setLoading(true);
     setSavedMsg("");
     api
-      .vehicleDetail(vehKey)
+      .vehicleDetail(vehKey, activeCampaign?.id)
       .then((res) => setData(res))
       .catch(() => setData(null))
       .finally(() => setLoading(false));
-  }, [vehKey]);
+  }, [vehKey, activeCampaign?.id]);
 
   if (!vehKey) return null;
 
@@ -46,9 +46,12 @@ export default function VehicleDrawer({ vehKey, cres = [], onClose, onSaved, onB
     setSaving(true);
     setSavedMsg("");
     try {
+      const targetPh = data?.vehicle?.owner_phone || data?.vehicle?.driver_phone || null;
       const res = await api.logDisposition({
         veh_key: vehKey,
         cre_name: creName,
+        campaign_id: activeCampaign?.id || null,
+        contact_phone: targetPh,
         bucket: data?.vehicle?.priority_bucket,
         outcome,
         competitor_name: outcome.startsWith("Servicing Elsewhere") ? (competitor || outcome) : null,
@@ -59,9 +62,9 @@ export default function VehicleDrawer({ vehKey, cres = [], onClose, onSaved, onB
       if (res?.recalibrated?.pm_status) {
         setSavedMsg(`Saved & recalibrated: ${res.recalibrated.pm_status} (${fmtNum(res.recalibrated.projected_odo)} km)`);
       } else {
-        setSavedMsg("Disposition logged!");
+        setSavedMsg(`Saved to ${activeCampaign?.name || "campaign"}!`);
       }
-      const refreshed = await api.vehicleDetail(vehKey);
+      const refreshed = await api.vehicleDetail(vehKey, activeCampaign?.id);
       setData(refreshed);
       if (onSaved) onSaved();
     } catch (err) {
@@ -74,7 +77,7 @@ export default function VehicleDrawer({ vehKey, cres = [], onClose, onSaved, onB
   async function handleBlockPhone(ph) {
     if (!ph) return;
     await onBlacklist(ph);
-    const refreshed = await api.vehicleDetail(vehKey);
+    const refreshed = await api.vehicleDetail(vehKey, activeCampaign?.id);
     setData(refreshed);
   }
 
@@ -116,6 +119,28 @@ export default function VehicleDrawer({ vehKey, cres = [], onClose, onSaved, onB
           <div className="p-8 text-sm text-rose-600">Vehicle not found.</div>
         ) : (
           <div className="p-5 space-y-5">
+            {/* Active Campaign Call Status Banner */}
+            {(v.campaign_outcome || data.phone_campaign_history?.length > 0) && (
+              <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/60 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-bold uppercase text-indigo-900">
+                    Status in {activeCampaign?.name || "Active Campaign"}
+                  </div>
+                  <CallStatusBadge vehicle={v} />
+                </div>
+                {data.phone_campaign_history?.length > 0 && (
+                  <div className="text-[11px] text-indigo-900/80 pt-1 border-t border-indigo-200/60 space-y-0.5">
+                    {data.phone_campaign_history.slice(0, 3).map((ph) => (
+                      <div key={ph.id}>
+                        <b>{ph.outcome}</b> on {ph.sibling_reg_no || ph.veh_key} by {ph.cre_name} ({ph.call_date})
+                        {ph.notes ? ` — "${ph.notes}"` : ""}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Key Metrics Strip */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">

@@ -324,6 +324,8 @@ CREATE TABLE IF NOT EXISTS cre_outreach_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     veh_key TEXT NOT NULL,
     chassis_no TEXT,
+    campaign_id INTEGER,
+    contact_phone TEXT,
     call_date TEXT NOT NULL,
     cre_name TEXT NOT NULL,
     bucket TEXT,
@@ -338,6 +340,19 @@ CREATE TABLE IF NOT EXISTS cre_outreach_log (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outreach_veh ON cre_outreach_log(veh_key, call_date DESC);
+
+CREATE TABLE IF NOT EXISTS campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    daily_cap INTEGER NOT NULL DEFAULT 20,
+    focus TEXT NOT NULL DEFAULT 'balanced',
+    status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'completed' | 'archived'
+    offer_note TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS phone_blacklist (
     phone_e164 TEXT PRIMARY KEY,
@@ -415,10 +430,39 @@ def db_session(db_path: Path | str = DB_PATH) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(db_path: Path | str = DB_PATH) -> None:
-    """Initialize all tables, indexes, and seed suggested staff phone reviews."""
+    """Initialize all tables, run safe additive migrations, and seed defaults."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        # Safe additive migration for pre-existing cre_outreach_log tables
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(cre_outreach_log)").fetchall()}
+        if "campaign_id" not in cols:
+            conn.execute("ALTER TABLE cre_outreach_log ADD COLUMN campaign_id INTEGER")
+        if "contact_phone" not in cols:
+            conn.execute("ALTER TABLE cre_outreach_log ADD COLUMN contact_phone TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_outreach_camp_phone ON cre_outreach_log(campaign_id, contact_phone)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_outreach_camp_veh ON cre_outreach_log(campaign_id, veh_key)")
+
+        # Seed default active campaign if none exist
+        camp_cnt = conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0]
+        if camp_cnt == 0:
+            conn.execute(
+                """
+                INSERT INTO campaigns(name, start_date, end_date, daily_cap, focus, status, offer_note, created_by, created_at)
+                VALUES (
+                    'Dec 2026 Year-End Service Camp',
+                    '2026-12-18',
+                    '2026-12-31',
+                    20,
+                    'balanced',
+                    'active',
+                    'Free Checkup + 5% off Parts & 10% off Labor on servicing',
+                    'system',
+                    datetime('now')
+                )
+                """
+            )
+
         for phone, reason in SUGGESTED_STAFF_PHONES:
             conn.execute(
                 """

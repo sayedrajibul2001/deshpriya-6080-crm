@@ -2,8 +2,10 @@ import React, { useEffect, useState } from "react";
 import { Copy, Check, ExternalLink, Download, ShieldCheck } from "lucide-react";
 import { api } from "../api";
 
-export default function WhatsAppReportPage({ istLock, refreshTick }) {
-  const [reportDate, setReportDate] = useState("2026-12-18");
+export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaign }) {
+  const [reportDate, setReportDate] = useState(
+    istLock?.ist_date || new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date())
+  );
   const [mode, setMode] = useState("detailed");
   const [bossPhone, setBossPhone] = useState("");
   const [report, setReport] = useState(null);
@@ -14,9 +16,14 @@ export default function WhatsAppReportPage({ istLock, refreshTick }) {
 
   useEffect(() => {
     api
-      .dailyWhatsAppReport({ report_date: reportDate, mode, recipient_phone: bossPhone })
+      .dailyWhatsAppReport({
+        report_date: reportDate,
+        mode,
+        recipient_phone: bossPhone,
+        ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
+      })
       .then(setReport);
-  }, [reportDate, mode, bossPhone, refreshTick]);
+  }, [reportDate, mode, bossPhone, refreshTick, activeCampaign?.id]);
 
   function handleCopy() {
     if (!report?.text) return;

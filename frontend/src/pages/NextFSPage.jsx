@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { api, fmtNum } from "../api";
-import { PhoneActionCell } from "../components/Badges";
+import { CallStatusBadge, PhoneActionCell } from "../components/Badges";
 
-export default function NextFSPage({ onSelectVehicle, onBlacklist, refreshTick }) {
+export default function NextFSPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("2027-01-31");
   const [stage, setStage] = useState("ALL");
@@ -17,17 +17,18 @@ export default function NextFSPage({ onSelectVehicle, onBlacklist, refreshTick }
     setLoading(true);
     api
       .predictableFS({
-        start_date: startDate,
-        end_date: endDate,
+        ...(startDate ? { start_date: startDate } : {}),
+        ...(endDate ? { end_date: endDate } : {}),
         stage,
         region,
         dealer_filter: dealerFilter,
         search,
         limit: 200,
+        ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
       })
       .then(setData)
       .finally(() => setLoading(false));
-  }, [startDate, endDate, stage, region, dealerFilter, search, refreshTick]);
+  }, [startDate, endDate, stage, region, dealerFilter, search, refreshTick, activeCampaign?.id]);
 
   const s = data.summary || {};
 
@@ -113,13 +114,14 @@ export default function NextFSPage({ onSelectVehicle, onBlacklist, refreshTick }
               <th className="px-3 py-2.5">Contact</th>
               <th className="px-3 py-2.5 text-right">Proj Odo / Target</th>
               <th className="px-3 py-2.5 text-right">25km Days</th>
+              <th className="px-3 py-2.5">Call Status</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {loading ? (
-              <tr><td colSpan={7} className="p-6 text-center text-slate-500">Predicting Free Service milestones...</td></tr>
+              <tr><td colSpan={8} className="p-6 text-center text-slate-500">Predicting Free Service milestones...</td></tr>
             ) : data.items.length === 0 ? (
-              <tr><td colSpan={7} className="p-6 text-center text-slate-500">No Free Service vehicles in selected filter.</td></tr>
+              <tr><td colSpan={8} className="p-6 text-center text-slate-500">No Free Service vehicles in selected filter.</td></tr>
             ) : (
               data.items.map((v) => (
                 <tr key={v.veh_key} onClick={() => onSelectVehicle(v.veh_key)} className="hover:bg-indigo-50/40 cursor-pointer">
@@ -152,6 +154,9 @@ export default function NextFSPage({ onSelectVehicle, onBlacklist, refreshTick }
                   </td>
                   <td className="px-3 py-2.5 text-right font-semibold text-slate-800">
                     {v.days_25km_1y}d
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <CallStatusBadge vehicle={v} />
                   </td>
                 </tr>
               ))

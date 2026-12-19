@@ -242,6 +242,117 @@ def run_all_assertions() -> None:
             )
         print("[PASS] 9h. Disposition, live odometer recalibration & Vehicle Sold suppression verified & cleaned up")
 
+        # 9j. Live IST internal clock endpoint
+        r_clk = client.get("/api/clock")
+        assert r_clk.status_code == 200
+        clk = r_clk.json()
+        assert all(k in clk for k in ("ist_date", "ist_time_full", "epoch_ms", "is_open")), f"Missing clock fields: {clk}"
+        print(f"[PASS] 9j. Live IST clock OK ({clk['ist_date']} {clk['ist_time_full']})")
+
+        # 9k. Campaign Hub lifecycle, campaign-scoped remark persistence & sibling-phone isolation
+        r_camps = client.get("/api/campaigns")
+        assert r_camps.status_code == 200 and len(r_camps.json().get("items", [])) >= 1
+        c1_id = r_camps.json()["items"][0]["id"]
+
+        r_c2 = client.post("/api/campaigns", json={
+            "name": "VERIFY_TEMP_CAMP",
+            "start_date": SNAPSHOT_DATE,
+            "end_date": "2026-12-31",
+            "daily_cap": 20,
+            "focus": "balanced",
+        })
+        assert r_c2.status_code == 200, f"Create campaign failed: {r_c2.text}"
+        c2_id = r_c2.json()["campaign"]["id"]
+
+        # Pick a vehicle with a verified owner phone; prefer one sharing a phone with a sibling truck
+        with db_session(DB_PATH) as conn:
+            sib_row = conn.execute(
+                """
+                SELECT owner_phone, COUNT(*) AS cnt FROM vehicles_master
+                WHERE is_vecv_oem = 0 AND is_b2b_quarantined = 0 AND owner_phone IS NOT NULL AND owner_phone != ''
+                GROUP BY owner_phone HAVING cnt >= 2 LIMIT 1
+                """
+            ).fetchone()
+            if sib_row:
+                sib_phone = sib_row["owner_phone"]
+                pair = conn.execute(
+                    "SELECT veh_key, last_call_date, last_disposition, last_callback_date FROM vehicles_master WHERE owner_phone = ? AND is_vecv_oem = 0 AND is_b2b_quarantined = 0 LIMIT 2",
+                    (sib_phone,),
+                ).fetchall()
+                v1_key = pair[0]["veh_key"]
+                v2_key = pair[1]["veh_key"]
+                v1_orig = dict(pair[0])
+            else:
+                one = conn.execute(
+                    "SELECT veh_key, owner_phone, last_call_date, last_disposition, last_callback_date FROM vehicles_master WHERE is_vecv_oem = 0 AND is_b2b_quarantined = 0 AND owner_phone IS NOT NULL LIMIT 1"
+                ).fetchone()
+                v1_key = one["veh_key"]
+                v2_key = None
+                sib_phone = one["owner_phone"]
+                v1_orig = dict(one)
+
+        r_cd = client.post("/api/dispositions", json={
+            "veh_key": v1_key,
+            "cre_name": "Sefali",
+            "outcome": "Callback Scheduled",
+            "callback_date": "2026-12-25",
+            "notes": "CAMP_TEST_REMARK",
+            "campaign_id": c2_id,
+            "contact_phone": sib_phone,
+        })
+        assert r_cd.status_code == 200, f"Campaign disposition failed: {r_cd.text}"
+        c_disp_id = r_cd.json()["id"]
+
+        r_v1_c2 = client.get(f"/api/vehicles/{v1_key}?campaign_id={c2_id}")
+        assert r_v1_c2.status_code == 200
+        v1_c2_data = r_v1_c2.json()
+        assert v1_c2_data["vehicle"]["campaign_outcome"] == "Callback Scheduled", f"Missing campaign_outcome on v1: {v1_c2_data['vehicle'].get('campaign_outcome')}"
+        assert v1_c2_data["vehicle"]["campaign_notes"] == "CAMP_TEST_REMARK"
+
+        # Verify queue endpoint also carries campaign remark persistence
+        r_q_c2 = client.get(f"/api/queues/ALL?campaign_id={c2_id}&cre_cap=false&search={v1_key}")
+        if r_q_c2.status_code == 200 and r_q_c2.json().get("items"):
+            q_match = [it for it in r_q_c2.json()["items"] if it["veh_key"] == v1_key]
+            if q_match:
+                assert q_match[0].get("campaign_outcome") == "Callback Scheduled"
+                assert q_match[0].get("campaign_notes") == "CAMP_TEST_REMARK"
+
+        r_v1_c1 = client.get(f"/api/vehicles/{v1_key}?campaign_id={c1_id}")
+        assert r_v1_c1.status_code == 200
+        assert r_v1_c1.json()["vehicle"].get("campaign_outcome") is None, "Campaign 2 remark leaked into Campaign 1!"
+
+        if v2_key:
+            r_v2_c2 = client.get(f"/api/vehicles/{v2_key}?campaign_id={c2_id}")
+            assert r_v2_c2.status_code == 200
+            v2_veh = r_v2_c2.json()["vehicle"]
+            assert v2_veh.get("campaign_outcome") == "Callback Scheduled", "Sibling phone did not inherit campaign_outcome!"
+            assert v2_veh.get("campaign_status_scope") == "phone", f"Expected scope='phone', got {v2_veh.get('campaign_status_scope')}"
+            assert len(r_v2_c2.json().get("phone_campaign_history", [])) >= 1
+
+        # Cleanup temp campaign & disposition
+        with db_session(DB_PATH) as conn:
+            conn.execute("DELETE FROM cre_outreach_log WHERE id = ?", (c_disp_id,))
+            conn.execute(
+                "UPDATE vehicles_master SET last_call_date = ?, last_disposition = ?, last_callback_date = ? WHERE veh_key = ?",
+                (v1_orig["last_call_date"], v1_orig["last_disposition"], v1_orig["last_callback_date"], v1_key),
+            )
+        r_c2_del = client.delete(f"/api/campaigns/{c2_id}")
+        assert r_c2_del.status_code == 200
+        print(f"[PASS] 9k. Campaign Hub isolation & sibling-phone remarks OK (sibling_checked={v2_key is not None})")
+
+        # 9l. Admin Backup JSON export & restore round-trip
+        r_bkp = client.get("/api/backup/export-json")
+        assert r_bkp.status_code == 200
+        bkp_json = r_bkp.json()
+        for key in ("campaigns", "phone_blacklist", "users"):
+            assert key in bkp_json, f"Backup JSON missing key: {key}"
+        r_rst = client.post(
+            "/api/backup/restore",
+            files={"file": ("crm_backup.json", r_bkp.content, "application/json")},
+        )
+        assert r_rst.status_code == 200 and r_rst.json().get("status") == "restored_json", f"Restore failed: {r_rst.text}"
+        print("[PASS] 9l. Admin Backup JSON export & restore round-trip OK")
+
         r_spa = client.get("/")
         assert r_spa.status_code == 200 and "Deshpriya Engineering (6080)" in r_spa.text
         print("[PASS] 9i. React SPA production bundle served at GET /")

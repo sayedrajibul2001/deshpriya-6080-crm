@@ -2,17 +2,17 @@ import React, { useEffect, useState } from "react";
 import { Users, AlertTriangle, Wrench, Sparkles, TrendingUp, PhoneCall, CheckCircle2, ArrowRight } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
 
-export default function Dashboard({ onNavigate, onSelectVehicle, refreshTick }) {
+export default function Dashboard({ onNavigate, onSelectVehicle, refreshTick, activeCampaign }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     setLoading(true);
     api
-      .dashboard()
+      .dashboard(activeCampaign?.id)
       .then(setData)
       .finally(() => setLoading(false));
-  }, [refreshTick]);
+  }, [refreshTick, activeCampaign?.id]);
 
   if (loading && !data) {
     return <div className="p-6 text-sm text-slate-500">Loading Deshpriya 6080 CRM metrics...</div>;
@@ -182,7 +182,7 @@ export default function Dashboard({ onNavigate, onSelectVehicle, refreshTick }) 
                       {cb.reg_no || cb.chassis_no} • {cb.customer_name}
                     </div>
                     <div className="text-slate-500">
-                      Promised: <b>{cb.last_callback_date}</b> • {cb.action_reason}
+                      Promised: <b>{cb.last_callback_date || cb.campaign_callback_date}</b> • {cb.action_reason}
                     </div>
                   </div>
                   <span className="font-bold text-indigo-700 shrink-0">{fmtINR(cb.est_ticket_inr)}</span>

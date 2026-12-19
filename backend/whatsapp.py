@@ -35,12 +35,21 @@ def get_ist_now() -> datetime:
     return datetime.now(IST_TZ)
 
 
+def get_ist_today() -> str:
+    """Return current IST calendar date as YYYY-MM-DD."""
+    return get_ist_now().strftime("%Y-%m-%d")
+
+
 def get_ist_lock_status() -> dict[str, Any]:
-    """Check whether current IST time is inside the 09:00-20:00 outreach window."""
+    """Return live IST clock metadata and 09:00-20:00 outreach lock status."""
     now = get_ist_now()
     allowed = IST_OUTREACH_START_HOUR <= now.hour < IST_OUTREACH_END_HOUR
     return {
+        "ist_date": now.strftime("%Y-%m-%d"),
         "ist_time": now.strftime("%Y-%m-%d %H:%M IST"),
+        "ist_time_full": now.strftime("%d %b %Y • %I:%M:%S %p IST"),
+        "ist_iso": now.isoformat(),
+        "epoch_ms": int(now.timestamp() * 1000),
         "hour": now.hour,
         "window": f"{IST_OUTREACH_START_HOUR:02d}:00-{IST_OUTREACH_END_HOUR:02d}:00 IST",
         "is_open": allowed,
@@ -366,10 +375,15 @@ def generate_daily_authority_report(
     report_date: str | None = None,
     mode: str = "compact",
     recipient_phone: str | None = None,
+    campaign_id: int | None = None,
 ) -> dict[str, Any]:
     """Generate daily higher-authority WhatsApp briefing from live database state."""
-    rdate = report_date or get_ist_now().strftime("%Y-%m-%d")
+    rdate = report_date or get_ist_today()
     month_prefix = rdate[:7]
+    camp_name = None
+    if campaign_id is not None:
+        crow = conn.execute("SELECT name FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        camp_name = crow["name"] if crow else None
 
     # Workshop pulse from Gate Register & Item Report / Ageing
     mtd_t0 = conn.execute(
@@ -394,18 +408,32 @@ def generate_daily_authority_report(
         (month_prefix,),
     ).fetchone()[0]
 
-    # Today's CRE outreach & conversions
-    today_calls = conn.execute(
-        "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ?",
-        (rdate,),
-    ).fetchone()[0]
-    today_booked = conn.execute(
-        "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND outcome = 'Booked'",
-        (rdate,),
-    ).fetchone()[0]
-    conv_row = conn.execute(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(recovered_revenue_inr), 0) AS rev FROM cre_outreach_log WHERE verified_conversion_jc_no IS NOT NULL"
-    ).fetchone()
+    # Today's CRE outreach & conversions (campaign-scoped when campaign_id provided)
+    if campaign_id is not None:
+        today_calls = conn.execute(
+            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND campaign_id = ?",
+            (rdate, campaign_id),
+        ).fetchone()[0]
+        today_booked = conn.execute(
+            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND outcome = 'Booked' AND campaign_id = ?",
+            (rdate, campaign_id),
+        ).fetchone()[0]
+        conv_row = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(recovered_revenue_inr), 0) AS rev FROM cre_outreach_log WHERE verified_conversion_jc_no IS NOT NULL AND campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+    else:
+        today_calls = conn.execute(
+            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ?",
+            (rdate,),
+        ).fetchone()[0]
+        today_booked = conn.execute(
+            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND outcome = 'Booked'",
+            (rdate,),
+        ).fetchone()[0]
+        conv_row = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(recovered_revenue_inr), 0) AS rev FROM cre_outreach_log WHERE verified_conversion_jc_no IS NOT NULL"
+        ).fetchone()
 
     # Priority queues summary
     p_rows = conn.execute(
@@ -467,7 +495,7 @@ def generate_daily_authority_report(
         f"- Gate T0 Entries: {mtd_t0} | Billed JCs: {mtd_billed} | Unbilled T0: {mtd_walkaways}",
         f"- 6080 Service Billing: {_fmt_inr(mtd_service_rev)} | OTC Spares: {_fmt_inr(mtd_otc_rev)}",
         "",
-        "*2. CRE Outreach & Conversions:*",
+        f"*2. CRE Outreach & Conversions{f' ({camp_name})' if camp_name else ''}:*",
         f"- Calls Logged ({rdate}): {today_calls} | Bookings: {today_booked}",
         f"- Closed-Loop Verified Conversions (All): {conv_row['cnt']} ({_fmt_inr(conv_row['rev'])})",
         "",

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api, fmtINR, fmtNum } from "../api";
-import { BucketBadge, PhoneActionCell, PMStatusBadge } from "../components/Badges";
+import { BucketBadge, CallStatusBadge, PhoneActionCell, PMStatusBadge } from "../components/Badges";
 
 const BUCKETS = [
   { id: "ALL", label: "All Priority (P1–P5)" },
@@ -11,7 +11,7 @@ const BUCKETS = [
   { id: "P5", label: "P5: 25km Conquest" },
 ];
 
-export default function QueuesPage({ initialBucket = "P1", onSelectVehicle, onBlacklist, refreshTick }) {
+export default function QueuesPage({ initialBucket = "P1", onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
   const [bucket, setBucket] = useState(initialBucket || "P1");
   const [creCap, setCreCap] = useState(true);
   const [partsIntercept, setPartsIntercept] = useState(false);
@@ -34,10 +34,11 @@ export default function QueuesPage({ initialBucket = "P1", onSelectVehicle, onBl
         search,
         parts_intercept_only: partsIntercept,
         limit: 150,
+        ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
       })
       .then(setData)
       .finally(() => setLoading(false));
-  }, [bucket, creCap, segment, search, partsIntercept, refreshTick]);
+  }, [bucket, creCap, segment, search, partsIntercept, refreshTick, activeCampaign?.id]);
 
   return (
     <div className="space-y-4">
@@ -100,7 +101,7 @@ export default function QueuesPage({ initialBucket = "P1", onSelectVehicle, onBl
               <th className="px-3 py-2.5">Schedule / Reason</th>
               <th className="px-3 py-2.5 text-right">6080 LTV / 25km</th>
               <th className="px-3 py-2.5 text-right">Est. Ticket</th>
-              <th className="px-3 py-2.5">Last Disposition</th>
+              <th className="px-3 py-2.5">Call Status / Remarks</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -145,13 +146,7 @@ export default function QueuesPage({ initialBucket = "P1", onSelectVehicle, onBl
                     {fmtINR(v.est_ticket_inr)}
                   </td>
                   <td className="px-3 py-2.5">
-                    {v.last_disposition ? (
-                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
-                        {v.last_disposition}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">Uncalled</span>
-                    )}
+                    <CallStatusBadge vehicle={v} />
                   </td>
                 </tr>
               ))

@@ -63,3 +63,45 @@ export function PhoneActionCell({ phone, role, onBlacklist }) {
     </div>
   );
 }
+
+export function CallStatusBadge({ vehicle }) {
+  const out = vehicle?.campaign_outcome;
+  if (!out) return <span className="text-slate-400">Uncalled</span>;
+
+  let color = "bg-slate-100 text-slate-700";
+  if (out === "Booked") color = "bg-emerald-100 text-emerald-800";
+  else if (out === "Callback Scheduled") color = "bg-amber-100 text-amber-800";
+  else if (out === "Vehicle Sold" || out === "Wrong Number") color = "bg-rose-100 text-rose-800";
+  else if (out.startsWith("Servicing Elsewhere")) color = "bg-orange-100 text-orange-800";
+
+  const label =
+    out === "Callback Scheduled" && vehicle?.campaign_callback_date
+      ? `Callback ${vehicle.campaign_callback_date}`
+      : out;
+
+  return (
+    <div className="space-y-0.5 max-w-[190px]">
+      <div className="flex items-center gap-1 flex-wrap">
+        <span className={`inline-flex px-2 py-0.5 rounded text-[11px] font-semibold ${color}`}>
+          {label}
+        </span>
+        {vehicle?.campaign_status_scope === "phone" && (
+          <span className="px-1 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[9px] font-bold uppercase" title="Matched via same phone number on another truck in this campaign">
+            Phone Match
+          </span>
+        )}
+      </div>
+      {vehicle?.campaign_notes && (
+        <div className="text-[10px] text-slate-600 truncate" title={vehicle.campaign_notes}>
+          &ldquo;{vehicle.campaign_notes}&rdquo;
+        </div>
+      )}
+      {vehicle?.campaign_call_date && (
+        <div className="text-[10px] text-slate-400">
+          {vehicle.campaign_cre_name} • {vehicle.campaign_call_date}
+          {vehicle.campaign_call_count > 1 ? ` (${vehicle.campaign_call_count}x)` : ""}
+        </div>
+      )}
+    </div>
+  );
+}

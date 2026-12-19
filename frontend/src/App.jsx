@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Search, RefreshCw } from "lucide-react";
+import { Search, RefreshCw, Repeat } from "lucide-react";
 import { api } from "./api";
 import Sidebar from "./components/Sidebar";
+import LiveClock from "./components/LiveClock";
 import VehicleDrawer from "./components/VehicleDrawer";
 import UploadModal from "./components/UploadModal";
 import Dashboard from "./pages/Dashboard";
@@ -14,6 +15,7 @@ import WhatsAppReportPage from "./pages/WhatsAppReportPage";
 import BlacklistEntitiesPage from "./pages/BlacklistEntitiesPage";
 import LoginPage from "./pages/LoginPage";
 import UsersSecurityPage from "./pages/UsersSecurityPage";
+import CampaignSelectorPage from "./pages/CampaignSelectorPage";
 
 const TITLES = {
   dashboard: "Executive Overview",
@@ -31,6 +33,14 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [currentUser, setCurrentUser] = useState(null);
   const [cloudSync, setCloudSync] = useState(false);
+  const [activeCampaign, setActiveCampaign] = useState(() => {
+    try {
+      const saved = localStorage.getItem("crm_active_campaign");
+      return saved ? JSON.parse(saved) : null;
+    } catch (_) {
+      return null;
+    }
+  });
 
   const [activeTab, setActiveTab] = useState("dashboard");
   const [queueBucket, setQueueBucket] = useState("P1");
@@ -63,11 +73,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!currentUser) return;
-    api.dashboard().then((d) => {
+    if (!currentUser || !activeCampaign) return;
+    api.dashboard(activeCampaign.id).then((d) => {
       setMeta({ ist_lock: d.ist_lock, blacklist: d.blacklist || {}, cres: d.cres || [] });
     });
-  }, [currentUser, refreshTick]);
+  }, [currentUser, activeCampaign, refreshTick]);
 
   useEffect(() => {
     if (globalQ.trim().length < 2) {
@@ -101,6 +111,18 @@ export default function App() {
     if (bucket) setQueueBucket(bucket);
   }
 
+  function selectCampaign(camp) {
+    setActiveCampaign(camp);
+    if (camp) {
+      localStorage.setItem("crm_active_campaign", JSON.stringify(camp));
+    } else {
+      localStorage.removeItem("crm_active_campaign");
+    }
+    setActiveTab("dashboard");
+    setSelectedVehKey(null);
+    triggerRefresh();
+  }
+
   async function handleLogout() {
     try {
       await api.logout();
@@ -130,6 +152,16 @@ export default function App() {
     );
   }
 
+  if (!activeCampaign) {
+    return (
+      <CampaignSelectorPage
+        currentUser={currentUser}
+        onSelectCampaign={selectCampaign}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
       <Sidebar
@@ -139,6 +171,8 @@ export default function App() {
         onOpenUpload={() => setShowUpload(true)}
         currentUser={currentUser}
         onLogout={handleLogout}
+        activeCampaign={activeCampaign}
+        onSwitchCampaign={() => selectCampaign(null)}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -187,15 +221,16 @@ export default function App() {
               )}
             </div>
 
-            {meta.ist_lock && (
-              <span
-                className={`hidden md:inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold ${
-                  meta.ist_lock.is_open ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
-                }`}
-              >
-                {meta.ist_lock.is_open ? "IST Outreach Open (09–20h)" : "IST Outreach Locked"}
-              </span>
-            )}
+            <button
+              onClick={() => selectCampaign(null)}
+              className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 whitespace-nowrap"
+              title="Switch active campaign"
+            >
+              <Repeat className="w-3.5 h-3.5" />
+              <span className="max-w-[160px] truncate">{activeCampaign.name}</span>
+            </button>
+
+            <LiveClock />
 
             <button
               onClick={triggerRefresh}
@@ -215,10 +250,16 @@ export default function App() {
 
         <main className="flex-1 p-6 max-w-[1600px] w-full mx-auto">
           {activeTab === "dashboard" && (
-            <Dashboard onNavigate={handleNavigate} onSelectVehicle={setSelectedVehKey} refreshTick={refreshTick} />
+            <Dashboard
+              activeCampaign={activeCampaign}
+              onNavigate={handleNavigate}
+              onSelectVehicle={setSelectedVehKey}
+              refreshTick={refreshTick}
+            />
           )}
           {activeTab === "queues" && (
             <QueuesPage
+              activeCampaign={activeCampaign}
               initialBucket={queueBucket}
               onSelectVehicle={setSelectedVehKey}
               onBlacklist={handleQuickBlacklist}
@@ -226,25 +267,45 @@ export default function App() {
             />
           )}
           {activeTab === "next_fs" && (
-            <NextFSPage onSelectVehicle={setSelectedVehKey} onBlacklist={handleQuickBlacklist} refreshTick={refreshTick} />
+            <NextFSPage
+              activeCampaign={activeCampaign}
+              onSelectVehicle={setSelectedVehKey}
+              onBlacklist={handleQuickBlacklist}
+              refreshTick={refreshTick}
+            />
           )}
           {activeTab === "pm_vehicles" && (
-            <PMVehiclesPage onSelectVehicle={setSelectedVehKey} onBlacklist={handleQuickBlacklist} refreshTick={refreshTick} />
+            <PMVehiclesPage
+              activeCampaign={activeCampaign}
+              onSelectVehicle={setSelectedVehKey}
+              onBlacklist={handleQuickBlacklist}
+              refreshTick={refreshTick}
+            />
           )}
           {activeTab === "best_roi" && (
-            <BestROIPage onSelectVehicle={setSelectedVehKey} onBlacklist={handleQuickBlacklist} refreshTick={refreshTick} />
+            <BestROIPage
+              activeCampaign={activeCampaign}
+              onSelectVehicle={setSelectedVehKey}
+              onBlacklist={handleQuickBlacklist}
+              refreshTick={refreshTick}
+            />
           )}
           {activeTab === "campaign_opt" && (
-            <CampaignOptimizerPage onSelectVehicle={setSelectedVehKey} onBlacklist={handleQuickBlacklist} refreshTick={refreshTick} />
+            <CampaignOptimizerPage
+              activeCampaign={activeCampaign}
+              onSelectVehicle={setSelectedVehKey}
+              onBlacklist={handleQuickBlacklist}
+              refreshTick={refreshTick}
+            />
           )}
           {activeTab === "whatsapp_report" && (
-            <WhatsAppReportPage istLock={meta.ist_lock} refreshTick={refreshTick} />
+            <WhatsAppReportPage activeCampaign={activeCampaign} istLock={meta.ist_lock} refreshTick={refreshTick} />
           )}
           {activeTab === "blacklist" && (
             <BlacklistEntitiesPage onRefreshAll={triggerRefresh} refreshTick={refreshTick} />
           )}
           {activeTab === "security" && (
-            <UsersSecurityPage currentUser={currentUser} cloudSync={cloudSync} />
+            <UsersSecurityPage currentUser={currentUser} cloudSync={cloudSync} onRestored={triggerRefresh} />
           )}
         </main>
       </div>
@@ -252,6 +313,7 @@ export default function App() {
       {selectedVehKey && (
         <VehicleDrawer
           vehKey={selectedVehKey}
+          activeCampaign={activeCampaign}
           cres={meta.cres}
           onClose={() => setSelectedVehKey(null)}
           onSaved={triggerRefresh}

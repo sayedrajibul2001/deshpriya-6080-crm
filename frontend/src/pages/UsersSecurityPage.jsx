@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { KeyRound, UserPlus, Cloud, CheckCircle2, AlertCircle } from "lucide-react";
+import { KeyRound, UserPlus, Cloud, CheckCircle2, AlertCircle, Download, Upload } from "lucide-react";
 import { api } from "../api";
 
-export default function UsersSecurityPage({ currentUser, cloudSync }) {
+export default function UsersSecurityPage({ currentUser, cloudSync, onRestored }) {
   const isAdmin = currentUser?.role === "admin";
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -15,6 +15,8 @@ export default function UsersSecurityPage({ currentUser, cloudSync }) {
   const [uPw, setUPw] = useState("");
   const [adminMsg, setAdminMsg] = useState("");
   const [syncMsg, setSyncMsg] = useState("");
+  const [restoreMsg, setRestoreMsg] = useState("");
+  const [restoreFile, setRestoreFile] = useState(null);
   const [busy, setBusy] = useState(false);
 
   async function loadUsers() {
@@ -89,6 +91,30 @@ export default function UsersSecurityPage({ currentUser, cloudSync }) {
     }
   }
 
+  async function handleRestore(e) {
+    e.preventDefault();
+    if (!restoreFile) return;
+    setBusy(true);
+    setRestoreMsg("");
+    try {
+      const res = await api.restoreBackup(restoreFile);
+      if (res.status === "restored_json") {
+        setRestoreMsg(
+          `Restored JSON backup: ${res.campaigns} campaigns, ${res.dispositions} calls, ${res.blacklist} blacklist entries, ${res.users} users.`
+        );
+      } else {
+        setRestoreMsg(`Restored full SQLite DB (${res.size_mb} MB).`);
+      }
+      setRestoreFile(null);
+      if (onRestored) onRestored();
+      await loadUsers();
+    } catch (err) {
+      setRestoreMsg(`Error: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-6 max-w-4xl">
       {/* Change My Password */}
@@ -141,6 +167,50 @@ export default function UsersSecurityPage({ currentUser, cloudSync }) {
               </button>
             </div>
             {syncMsg && <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">{syncMsg}</div>}
+          </div>
+
+          {/* Backup & Restore Card */}
+          <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Backup & Restore (Admin Only)</h3>
+              <p className="text-xs text-slate-500">
+                Download a portable JSON backup (campaigns, call remarks, blacklist, users) or a full compressed SQLite database snapshot (.db.gz), and restore anytime.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2.5">
+              <a
+                href={api.backupJsonUrl()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
+              >
+                <Download className="w-3.5 h-3.5" /> Download Operational Backup (.json)
+              </a>
+              <a
+                href={api.backupDbUrl()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 text-white text-xs font-semibold hover:bg-slate-900"
+              >
+                <Download className="w-3.5 h-3.5" /> Download Full DB Backup (.db.gz)
+              </a>
+            </div>
+            <form onSubmit={handleRestore} className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+              <input
+                type="file"
+                accept=".json,.gz,.db"
+                onChange={(e) => setRestoreFile(e.target.files?.[0] || null)}
+                className="text-xs text-slate-700 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-amber-50 file:text-amber-800 file:font-semibold hover:file:bg-amber-100"
+              />
+              <button
+                type="submit"
+                disabled={!restoreFile || busy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" /> Restore Backup
+              </button>
+            </form>
+            {restoreMsg && (
+              <div className={`p-2.5 rounded-lg text-xs font-medium ${restoreMsg.startsWith("Error") ? "bg-rose-50 text-rose-800" : "bg-emerald-50 text-emerald-800"}`}>
+                {restoreMsg}
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">

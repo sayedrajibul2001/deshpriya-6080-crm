@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Package } from "lucide-react";
 import { api, fmtINR, fmtNum } from "../api";
-import { PhoneActionCell, PMStatusBadge } from "../components/Badges";
+import { CallStatusBadge, PhoneActionCell, PMStatusBadge } from "../components/Badges";
 
 const TABS = [
   { id: "pm_due", label: "PM Due Window" },
@@ -12,7 +12,7 @@ const TABS = [
   { id: "warranty_cliff", label: "60d Warranty Cliff" },
 ];
 
-export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTick }) {
+export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTick, activeCampaign }) {
   const [tab, setTab] = useState("pm_due");
   const [segment, setSegment] = useState("ALL");
   const [search, setSearch] = useState("");
@@ -23,10 +23,16 @@ export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTi
   useEffect(() => {
     setLoading(true);
     api
-      .pmVehicles({ tab, segment, search, limit: 200 })
+      .pmVehicles({
+        tab,
+        segment,
+        search,
+        limit: 200,
+        ...(activeCampaign?.id ? { campaign_id: activeCampaign.id } : {}),
+      })
       .then(setData)
       .finally(() => setLoading(false));
-  }, [tab, segment, search, refreshTick]);
+  }, [tab, segment, search, refreshTick, activeCampaign?.id]);
 
   const counts = data.counts || {};
   const fc = data.consumables_forecast_15d;
@@ -110,13 +116,14 @@ export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTi
               <th className="px-3 py-2.5">Major Overhaul / Repeat Risk</th>
               <th className="px-3 py-2.5 text-right">Proj Odo</th>
               <th className="px-3 py-2.5 text-right">Pre-Quote Est ₹</th>
+              <th className="px-3 py-2.5">Call Status</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {loading ? (
-              <tr><td colSpan={7} className="p-6 text-center text-slate-500">Loading schedule-aware PM vehicles...</td></tr>
+              <tr><td colSpan={8} className="p-6 text-center text-slate-500">Loading schedule-aware PM vehicles...</td></tr>
             ) : data.items.length === 0 ? (
-              <tr><td colSpan={7} className="p-6 text-center text-slate-500">No vehicles in this view.</td></tr>
+              <tr><td colSpan={8} className="p-6 text-center text-slate-500">No vehicles in this view.</td></tr>
             ) : (
               data.items.map((v) => (
                 <tr key={v.veh_key} onClick={() => onSelectVehicle(v.veh_key)} className="hover:bg-indigo-50/40 cursor-pointer">
@@ -160,6 +167,9 @@ export default function PMVehiclesPage({ onSelectVehicle, onBlacklist, refreshTi
                   </td>
                   <td className="px-3 py-2.5 text-right font-bold text-indigo-700">
                     {fmtINR(v.est_ticket_inr)}
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <CallStatusBadge vehicle={v} />
                   </td>
                 </tr>
               ))
