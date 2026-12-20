@@ -219,11 +219,11 @@ def render_template(
     if lang == "bn":
         val_line = f"\n• *মেয়াদ:* {validity} পর্যন্ত" if validity else ""
         action_block = (
-            f"🎁 *বিশেষ সার্ভিস অফার:*\n"
+            f"*বিশেষ সার্ভিস অফার:*\n"
             f"• {offer_bn}{val_line}\n\n"
-            f"📍 *{LOCATION_ANCHOR_BN}*\n"
-            f"ম্যাপ: {GOOGLE_MAPS_URL}\n"
-            f"📞 বুকিং: {CRE_WHATSAPP_DISPLAY} | ২৪×৭ হেল্পলাইন: {HELPLINE_DISPLAY}\n\n"
+            f"*ঠিকানা:* {LOCATION_ANCHOR_BN}\n"
+            f"*ম্যাপ:* {GOOGLE_MAPS_URL}\n"
+            f"*বুকিং:* {CRE_WHATSAPP_DISPLAY} | *২৪×৭ হেল্পলাইন:* {HELPLINE_DISPLAY}\n\n"
             f"_রিপ্লাই দেওয়ার প্রয়োজন নেই — সরাসরি কল করুন বা ড্রাইভারকে ফরওয়ার্ড করে অগ্রাধিকার বে-তে সার্ভিস নিন।_"
         )
         if code == "T2":
@@ -288,11 +288,11 @@ def render_template(
     elif lang == "hi":
         val_line = f"\n• *वैधता:* {validity} तक" if validity else ""
         action_block = (
-            f"🎁 *विशेष सर्विस ऑफर:*\n"
+            f"*विशेष सर्विस ऑफर:*\n"
             f"• {offer_hi}{val_line}\n\n"
-            f"📍 *{LOCATION_ANCHOR_HI}*\n"
-            f"मैप: {GOOGLE_MAPS_URL}\n"
-            f"📞 बुकिंग: {CRE_WHATSAPP_DISPLAY} | 24×7 हेल्पलाइन: {HELPLINE_DISPLAY}\n\n"
+            f"*पता:* {LOCATION_ANCHOR_HI}\n"
+            f"*मैप:* {GOOGLE_MAPS_URL}\n"
+            f"*बुकिंग:* {CRE_WHATSAPP_DISPLAY} | *24×7 हेल्पलाइन:* {HELPLINE_DISPLAY}\n\n"
             f"_रिप्लाई करने की ज़रूरत नहीं — सीधे कॉल करें या यह मैसेज ड्राइवर को फॉरवर्ड कर प्राथमिकता बे में एंट्री पाएं।_"
         )
         if code == "T2":
@@ -357,11 +357,11 @@ def render_template(
     else:
         val_line = f"\n• *Valid till:* {validity}" if validity else ""
         action_block = (
-            f"🎁 *Active Workshop Privilege:*\n"
+            f"*Active Workshop Privilege:*\n"
             f"• {offer_en}{val_line}\n\n"
-            f"📍 *{LOCATION_ANCHOR_EN}*\n"
-            f"Maps: {GOOGLE_MAPS_URL}\n"
-            f"📞 Booking: {CRE_WHATSAPP_DISPLAY} | 24x7 Helpline: {HELPLINE_DISPLAY}\n\n"
+            f"*Location:* {LOCATION_ANCHOR_EN}\n"
+            f"*Maps:* {GOOGLE_MAPS_URL}\n"
+            f"*Booking:* {CRE_WHATSAPP_DISPLAY} | *24x7 Helpline:* {HELPLINE_DISPLAY}\n\n"
             f"_No need to reply — tap to call {CRE_WHATSAPP_DISPLAY} or forward this message to your driver for direct priority bay entry._"
         )
         if code == "T2":

@@ -409,6 +409,7 @@ def run_all_assertions() -> None:
                 txt = rendered["text"]
                 ok, viol = validate_whatsapp_copy(txt, is_cng_ev_bus=(code == "T8"))
                 assert ok, f"Template {code}/{lg} failed guardrail: {viol}"
+                assert all(ord(ch) <= 0xFFFF for ch in txt), f"Non-BMP emoji found in {code}/{lg} (breaks wa.me)"
                 assert GOOGLE_MAPS_URL in txt, f"Template {code}/{lg} missing Google Maps URL"
                 assert CRE_WHATSAPP_DISPLAY in txt, f"Template {code}/{lg} missing CRE booking phone"
                 assert expected_offer[lg] in txt, f"Template {code}/{lg} missing active offer"

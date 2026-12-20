@@ -20,7 +20,7 @@ const NAV_ITEMS = [
   { id: "pm_vehicles", label: "PM & Major Overhaul", icon: Wrench },
   { id: "best_roi", label: "Best ROI Call List", icon: TrendingUp },
   { id: "campaign_opt", label: "Campaign Optimizer", icon: Target },
-  { id: "whatsapp_report", label: "WhatsApp & Daily Brief", icon: MessageSquareText },
+  { id: "whatsapp_report", label: "Bulk WhatsApp & Offers", icon: MessageSquareText },
   { id: "blacklist", label: "Blacklist & Fleets", icon: ShieldBan },
   { id: "security", label: "Users & Security", icon: ShieldCheck },
 ];
