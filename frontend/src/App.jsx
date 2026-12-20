@@ -347,7 +347,13 @@ export default function App() {
             />
           )}
           {activeTab === "whatsapp_report" && (
-            <WhatsAppReportPage activeCampaign={activeCampaign} istLock={meta.ist_lock} refreshTick={refreshTick} />
+            <WhatsAppReportPage
+              activeCampaign={activeCampaign}
+              currentUser={currentUser}
+              istLock={meta.ist_lock}
+              refreshTick={refreshTick}
+              onUpdated={triggerRefresh}
+            />
           )}
           {activeTab === "blacklist" && (
             <BlacklistEntitiesPage onRefreshAll={triggerRefresh} refreshTick={refreshTick} />

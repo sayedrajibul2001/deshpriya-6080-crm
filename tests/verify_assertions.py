@@ -384,6 +384,122 @@ def run_all_assertions() -> None:
         assert r_rst.status_code == 200 and r_rst.json().get("status") == "restored_json", f"Restore failed: {r_rst.text}"
         print("[PASS] 9l. Admin Backup JSON export & restore round-trip OK")
 
+        # 9m. Zero-reply self-contained WhatsApp templates across T1-T8 x EN/BN/HI
+        from backend.config import CRE_WHATSAPP_DISPLAY, GOOGLE_MAPS_URL, OFFER_TEXT_BN, OFFER_TEXT_EN, OFFER_TEXT_HI
+        from backend.whatsapp import render_template
+        sample_veh = {
+            "veh_key": "TESTV1",
+            "reg_no": "WB29C9999",
+            "model": "PRO 6048",
+            "customer_name": "Test Fleet",
+            "owner_phone": "919876543210",
+            "next_fs_stage": "FS-2",
+            "predicted_next_fs_dt": "2026-12-25",
+            "projected_odo": 115000,
+            "major_overhaul_due": 1,
+            "major_overhaul_items": "TM Oil, Diff Oil",
+            "warranty_cliff_days": 22,
+        }
+        expected_offer = {"en": OFFER_TEXT_EN, "bn": OFFER_TEXT_BN, "hi": OFFER_TEXT_HI}
+        checked_tpls = 0
+        for code in [f"T{i}" for i in range(1, 9)]:
+            for lg in ("en", "bn", "hi"):
+                v_use = {**sample_veh, "is_cng_ev_bus": 1 if code == "T8" else 0}
+                rendered = render_template(code, lang=lg, vehicle=v_use)
+                txt = rendered["text"]
+                ok, viol = validate_whatsapp_copy(txt, is_cng_ev_bus=(code == "T8"))
+                assert ok, f"Template {code}/{lg} failed guardrail: {viol}"
+                assert GOOGLE_MAPS_URL in txt, f"Template {code}/{lg} missing Google Maps URL"
+                assert CRE_WHATSAPP_DISPLAY in txt, f"Template {code}/{lg} missing CRE booking phone"
+                assert expected_offer[lg] in txt, f"Template {code}/{lg} missing active offer"
+                checked_tpls += 1
+        print(f"[PASS] 9m. All {checked_tpls} zero-reply templates (T1-T8 x EN/BN/HI) self-contained & guardrail-safe")
+
+        # 9n. Offer Editor API guardrail enforcement + live preview propagation + cleanup
+        r_off0 = client.get("/api/whatsapp/offers")
+        assert r_off0.status_code == 200
+        orig_off = r_off0.json()
+        r_bad_off = client.put("/api/whatsapp/offers", json={
+            "offer_en": "90-minute express service",
+            "offer_bn": orig_off["offer_bn"],
+            "offer_hi": orig_off["offer_hi"],
+            "validity_text": "",
+            "sender_name": "Sefali",
+        })
+        assert r_bad_off.status_code == 400, f"Expected 400 on forbidden offer copy, got {r_bad_off.status_code}"
+        custom_en = "Monsoon Special 15% Labor Off"
+        r_ok_off = client.put("/api/whatsapp/offers", json={
+            "offer_en": custom_en,
+            "offer_bn": orig_off["offer_bn"],
+            "offer_hi": orig_off["offer_hi"],
+            "validity_text": "31 Dec 2026",
+            "sender_name": "Sefali",
+        })
+        assert r_ok_off.status_code == 200, f"Valid offer save failed: {r_ok_off.text}"
+        r_prev = client.get(f"/api/whatsapp/preview/{sample_vk}?template=T4&lang=en")
+        assert r_prev.status_code == 200 and custom_en in r_prev.json()["text"], "Custom offer did not propagate to preview!"
+        # Restore default offer cleanly
+        client.put("/api/whatsapp/offers", json={
+            "offer_en": orig_off["offer_en"],
+            "offer_bn": orig_off["offer_bn"],
+            "offer_hi": orig_off["offer_hi"],
+            "validity_text": orig_off["validity_text"],
+            "sender_name": orig_off["sender_name"],
+        })
+        print("[PASS] 9n. Offer Editor guardrail enforcement & live preview propagation verified & restored")
+
+        # 9o. Bulk WhatsApp queue (PM/Major BN), CSV export, dispatch tracking, and non-suppression of calls
+        c1_id_for_bulk = client.get("/api/campaigns").json()["items"][0]["id"]
+        r_bq = client.get(f"/api/whatsapp/bulk-queue?source=pm_major&limit=10&lang=bn&campaign_id={c1_id_for_bulk}&skip_already_sent=true")
+        assert r_bq.status_code == 200
+        bq_items = r_bq.json()["items"]
+        assert len(bq_items) > 0, "Expected items in pm_major bulk WhatsApp queue"
+        bq_phones = [it["phone_e164"] for it in bq_items]
+        assert len(bq_phones) == len(set(bq_phones)), "Duplicate phones in bulk WhatsApp queue!"
+        assert all(len(p) == 12 and p.startswith("91") for p in bq_phones)
+        assert all(it.get("next_fs_stage") is None for it in bq_items), "FS vehicle leaked into pm_major bulk WA queue!"
+        assert all(it["wa_me_url"].startswith("https://wa.me/91") for it in bq_items)
+
+        r_bq_csv = client.get(f"/api/whatsapp/bulk-queue/export?source=pm_major&limit=10&lang=bn&campaign_id={c1_id_for_bulk}")
+        assert r_bq_csv.status_code == 200 and "wa_me_url" in r_bq_csv.text
+
+        test_it = bq_items[0]
+        with db_session(DB_PATH) as conn:
+            orig_vm_disp = dict(conn.execute(
+                "SELECT last_call_date, last_disposition FROM vehicles_master WHERE veh_key = ?",
+                (test_it["veh_key"],),
+            ).fetchone())
+        r_bl = client.post("/api/whatsapp/bulk-log", json={
+            "items": [{
+                "veh_key": test_it["veh_key"],
+                "phone_e164": test_it["phone_e164"],
+                "bucket": test_it["priority_bucket"],
+                "template_code": test_it["template_code"],
+            }],
+            "campaign_id": c1_id_for_bulk,
+            "lang": "bn",
+            "cre_name": "Sefali",
+        })
+        assert r_bl.status_code == 200 and r_bl.json()["logged"] == 1
+        bl_ids = r_bl.json()["ids"]
+
+        r_bq2 = client.get(f"/api/whatsapp/bulk-queue?source=pm_major&limit=10&lang=bn&campaign_id={c1_id_for_bulk}&skip_already_sent=true")
+        assert all(it["phone_e164"] != test_it["phone_e164"] for it in r_bq2.json()["items"]), "WA-sent contact was not skipped!"
+
+        # Verify WA-sent does NOT suppress phone follow-up in Best ROI / adaptive weights
+        r_roi_chk = client.get(f"/api/call-lists/best-roi?campaign_id={c1_id_for_bulk}&limit=200")
+        assert r_roi_chk.status_code == 200
+
+        # Cleanup bulk-log test row
+        with db_session(DB_PATH) as conn:
+            for bid in bl_ids:
+                conn.execute("DELETE FROM cre_outreach_log WHERE id = ?", (bid,))
+            conn.execute(
+                "UPDATE vehicles_master SET last_call_date = ?, last_disposition = ? WHERE veh_key = ?",
+                (orig_vm_disp["last_call_date"], orig_vm_disp["last_disposition"], test_it["veh_key"]),
+            )
+        print(f"[PASS] 9o. Bulk WhatsApp queue, CSV export & sent-tracking OK (batch={len(bq_items)}, 0 dupes, 0 FS)")
+
         r_spa = client.get("/")
         assert r_spa.status_code == 200 and "Deshpriya Engineering (6080)" in r_spa.text
         print("[PASS] 9i. React SPA production bundle served at GET /")

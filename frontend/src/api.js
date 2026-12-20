@@ -130,8 +130,26 @@ export const api = {
     const sp = new URLSearchParams(params);
     return req(`/reports/daily-whatsapp?${sp.toString()}`);
   },
-  whatsappExportUrl: (queueType, bucket = "ALL", lang = "en") =>
-    `/api/whatsapp/export/${queueType}?bucket=${encodeURIComponent(bucket)}&lang=${encodeURIComponent(lang)}`,
+  getOffers: (campaignId) => req(`/whatsapp/offers${campaignId ? `?campaign_id=${campaignId}` : ""}`),
+  saveOffers: (payload) =>
+    req("/whatsapp/offers", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  bulkWhatsappQueue: (params = {}) => {
+    const sp = new URLSearchParams(params);
+    return req(`/whatsapp/bulk-queue?${sp.toString()}`);
+  },
+  bulkWhatsappCsvUrl: (params = {}) => `/api/whatsapp/bulk-queue/export?${new URLSearchParams(params).toString()}`,
+  logBulkWhatsapp: (payload) =>
+    req("/whatsapp/bulk-log", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  whatsappExportUrl: (queueType, bucket = "ALL", lang = "en", campaignId = null) =>
+    `/api/whatsapp/export/${queueType}?bucket=${encodeURIComponent(bucket)}&lang=${encodeURIComponent(lang)}${campaignId ? `&campaign_id=${campaignId}` : ""}`,
   entities: (search = "") => req(`/entities?search=${encodeURIComponent(search)}`),
   approveMerge: (candidateId) =>
     req("/entities/merge", {

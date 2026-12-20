@@ -34,6 +34,7 @@ from backend.cloud_sync import (
     is_cloud_enabled,
     push_db_snapshot_to_cloud,
     restore_from_cloud_on_startup,
+    sync_app_setting_to_cloud,
     sync_blacklist_to_cloud,
     sync_campaign_to_cloud,
     sync_disposition_to_cloud,
@@ -65,11 +66,15 @@ from backend.etl import (
 from backend.hygiene import normalize_phone
 from backend.schedules import get_oem_lubricant_quote
 from backend.whatsapp import (
+    OFFERS_SETTINGS_KEY,
+    build_bulk_whatsapp_queue,
     export_whatsapp_csv,
     generate_daily_authority_report,
+    get_active_offers,
     get_ist_lock_status,
     get_ist_today,
     render_template,
+    save_active_offers,
 )
 
 app = FastAPI(title="Deshpriya 6080 CRM", version="1.0.0")
@@ -152,6 +157,29 @@ class UserPatchPayload(BaseModel):
     is_active: bool | None = None
     role: str | None = None
     display_name: str | None = None
+
+
+class OfferSettingsPayload(BaseModel):
+    offer_en: str
+    offer_bn: str
+    offer_hi: str
+    validity_text: str = ""
+    sender_name: str = "Sefali"
+    campaign_id: int | None = None
+
+
+class BulkLogItem(BaseModel):
+    veh_key: str
+    phone_e164: str
+    bucket: str | None = None
+    template_code: str = "T1"
+
+
+class BulkLogPayload(BaseModel):
+    items: list[BulkLogItem]
+    campaign_id: int | None = None
+    lang: str = "en"
+    cre_name: str = "Sefali"
 
 
 protected_router = APIRouter(dependencies=[Depends(require_user)])
@@ -551,6 +579,18 @@ async def restore_backup(
                 sync_user_to_cloud(conn, u["username"])
                 u_restored += 1
 
+            for st in bundle.get("app_settings", []):
+                if st.get("key") and st.get("value") is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO app_settings(key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (st["key"], st["value"]),
+                    )
+                    if st["key"] == OFFERS_SETTINGS_KEY:
+                        sync_app_setting_to_cloud(conn, st["key"])
+
             refresh_after_blacklist_change(conn)
             # Re-apply latest dispositions onto vehicles_master
             seen_vks: set[str] = set()
@@ -865,15 +905,16 @@ def vehicle_detail(veh_key: str, campaign_id: int | None = Query(None)) -> dict[
         tele_rec = conn.execute("SELECT * FROM telematics_unified WHERE chassis_no = ?", (ch,)).fetchone()
 
         oem_quote = get_oem_lubricant_quote(v.get("platform") or "LD_DIESEL", bool(v.get("is_cng_ev_bus")))
+        offers = get_active_offers(conn, campaign_id=campaign_id)
         tpl_code = "T8" if v.get("is_cng_ev_bus") else (v.get("recommended_template") or "T1")
         wa_previews = {
-            "en": render_template(tpl_code, "en", v),
-            "bn": render_template(tpl_code, "bn", v),
-            "hi": render_template(tpl_code, "hi", v),
+            "en": render_template(tpl_code, "en", v, offers=offers),
+            "bn": render_template(tpl_code, "bn", v, offers=offers),
+            "hi": render_template(tpl_code, "hi", v, offers=offers),
+            "t5_en": render_template("T5", "en", v, offers=offers),
+            "t5_bn": render_template("T5", "bn", v, offers=offers),
+            "t5_hi": render_template("T5", "hi", v, offers=offers),
         }
-        if tpl_code == "T4":
-            wa_previews["t5_en"] = render_template("T5", "en", v)
-            wa_previews["t5_bn"] = render_template("T5", "bn", v)
 
     return {
         "vehicle": v,
@@ -1212,16 +1253,161 @@ def force_refresh_lists() -> dict[str, Any]:
     return {"status": "refreshed", **refresh_stats}
 
 
+@protected_router.get("/api/whatsapp/offers")
+def get_whatsapp_offers(campaign_id: int | None = Query(None)) -> dict[str, Any]:
+    with db_session(DB_PATH) as conn:
+        return get_active_offers(conn, campaign_id=campaign_id)
+
+
+@protected_router.put("/api/whatsapp/offers")
+def update_whatsapp_offers(payload: OfferSettingsPayload) -> dict[str, Any]:
+    with db_session(DB_PATH) as conn:
+        try:
+            saved = save_active_offers(conn, payload.model_dump(), campaign_id=payload.campaign_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        sync_app_setting_to_cloud(conn, OFFERS_SETTINGS_KEY)
+        if payload.campaign_id is not None:
+            sync_campaign_to_cloud(conn, payload.campaign_id)
+    return {"status": "saved", "offers": saved}
+
+
+@protected_router.get("/api/whatsapp/bulk-queue")
+def whatsapp_bulk_queue(
+    source: str = Query("pm_major"),
+    bucket: str = Query("ALL"),
+    focus: str = Query("pm_major"),
+    queue_type: str = Query("owners"),
+    lang: str = Query("en"),
+    limit: int = Query(50, ge=1, le=250),
+    skip_already_sent: bool = Query(True),
+    campaign_id: int | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+) -> dict[str, Any]:
+    if queue_type not in ("owners", "drivers"):
+        raise HTTPException(status_code=400, detail="queue_type must be 'owners' or 'drivers'")
+    with db_session(DB_PATH) as conn:
+        return build_bulk_whatsapp_queue(
+            conn,
+            source=source,
+            bucket=bucket,
+            focus=focus,
+            queue_type=queue_type,
+            lang=lang,
+            limit=limit,
+            skip_already_sent=skip_already_sent,
+            campaign_id=campaign_id,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+
+@protected_router.get("/api/whatsapp/bulk-queue/export")
+def export_whatsapp_bulk_queue_csv(
+    source: str = Query("pm_major"),
+    bucket: str = Query("ALL"),
+    focus: str = Query("pm_major"),
+    queue_type: str = Query("owners"),
+    lang: str = Query("en"),
+    limit: int = Query(50, ge=1, le=250),
+    skip_already_sent: bool = Query(True),
+    campaign_id: int | None = Query(None),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+) -> Response:
+    if queue_type not in ("owners", "drivers"):
+        raise HTTPException(status_code=400, detail="queue_type must be 'owners' or 'drivers'")
+    with db_session(DB_PATH) as conn:
+        data = build_bulk_whatsapp_queue(
+            conn,
+            source=source,
+            bucket=bucket,
+            focus=focus,
+            queue_type=queue_type,
+            lang=lang,
+            limit=limit,
+            skip_already_sent=skip_already_sent,
+            campaign_id=campaign_id,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    buf = io.StringIO()
+    cols = [
+        "phone_e164", "role", "priority_bucket", "template_code", "is_cng_ev_bus",
+        "veh_key", "chassis_no", "reg_no", "customer_name", "model",
+        "est_ticket_inr", "already_sent", "message_text", "wa_me_url",
+    ]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    w.writerows(data["items"])
+    fname = f"wa_bulk_{source}_{queue_type}_{lang}.csv"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@protected_router.post("/api/whatsapp/bulk-log")
+def log_bulk_whatsapp(payload: BulkLogPayload) -> dict[str, Any]:
+    if not payload.items:
+        return {"status": "ok", "logged": 0, "ids": []}
+    cdate = get_ist_today()
+    logged_ids: list[int] = []
+    with db_session(DB_PATH) as conn:
+        camp_id = payload.campaign_id
+        if camp_id is None:
+            dc = conn.execute("SELECT id FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1").fetchone()
+            camp_id = dc["id"] if dc else None
+        for it in payload.items:
+            vm = conn.execute(
+                "SELECT veh_key, chassis_no, priority_bucket, last_disposition FROM vehicles_master WHERE veh_key = ?",
+                (it.veh_key,),
+            ).fetchone()
+            if not vm:
+                continue
+            cur = conn.execute(
+                """
+                INSERT INTO cre_outreach_log (
+                    veh_key, chassis_no, campaign_id, contact_phone, call_date, cre_name, bucket, outcome,
+                    notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'WhatsApp Sent', ?, datetime('now'))
+                """,
+                (
+                    vm["veh_key"],
+                    vm["chassis_no"],
+                    camp_id,
+                    it.phone_e164,
+                    cdate,
+                    payload.cre_name or "Sefali",
+                    it.bucket or vm["priority_bucket"],
+                    f"Bulk WA ({it.template_code}/{payload.lang.upper()})",
+                ),
+            )
+            did = int(cur.lastrowid)
+            logged_ids.append(did)
+            # Only populate summary if no phone call disposition exists yet (never overwrite Booked/Callback)
+            if not vm["last_disposition"]:
+                conn.execute(
+                    "UPDATE vehicles_master SET last_call_date=?, last_disposition='WhatsApp Sent' WHERE veh_key=?",
+                    (cdate, vm["veh_key"]),
+                )
+            sync_disposition_to_cloud(conn, did)
+    return {"status": "logged", "logged": len(logged_ids), "campaign_id": camp_id, "ids": logged_ids}
+
+
 @protected_router.get("/api/whatsapp/export/{queue_type}")
 def download_whatsapp_csv(
     queue_type: str,
     bucket: str = Query("ALL"),
     lang: str = Query("en"),
+    campaign_id: int | None = Query(None),
 ) -> Response:
     if queue_type not in ("owners", "drivers"):
         raise HTTPException(status_code=400, detail="queue_type must be 'owners' or 'drivers'")
     with db_session(DB_PATH) as conn:
-        csv_data = export_whatsapp_csv(conn, queue_type=queue_type, bucket=bucket, lang=lang)
+        csv_data = export_whatsapp_csv(conn, queue_type=queue_type, bucket=bucket, lang=lang, campaign_id=campaign_id)
     fname = f"wa_fleet_{queue_type}_{bucket.lower()}_{lang}.csv"
     return Response(
         content=csv_data,
@@ -1231,12 +1417,18 @@ def download_whatsapp_csv(
 
 
 @protected_router.get("/api/whatsapp/preview/{veh_key}")
-def whatsapp_preview(veh_key: str, template: str = Query("T1"), lang: str = Query("en")) -> dict[str, Any]:
+def whatsapp_preview(
+    veh_key: str,
+    template: str = Query("T1"),
+    lang: str = Query("en"),
+    campaign_id: int | None = Query(None),
+) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
         row = conn.execute("SELECT * FROM vehicles_master WHERE veh_key = ?", (veh_key,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Vehicle not found")
-        return render_template(template, lang, dict(row))
+        offers = get_active_offers(conn, campaign_id=campaign_id)
+        return render_template(template, lang, dict(row), offers=offers)
 
 
 @protected_router.get("/api/reports/daily-whatsapp")

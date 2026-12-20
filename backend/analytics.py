@@ -384,12 +384,12 @@ def get_best_roi_call_list(
         cutoff_called = _add_days(today_ist, -exclude_called_days)
         if campaign_id is not None:
             recent_rows = conn.execute(
-                "SELECT DISTINCT veh_key FROM cre_outreach_log WHERE campaign_id = ? AND call_date >= ?",
+                "SELECT DISTINCT veh_key FROM cre_outreach_log WHERE campaign_id = ? AND call_date >= ? AND outcome != 'WhatsApp Sent'",
                 (campaign_id, cutoff_called),
             ).fetchall()
         else:
             recent_rows = conn.execute(
-                "SELECT DISTINCT veh_key FROM cre_outreach_log WHERE call_date >= ?",
+                "SELECT DISTINCT veh_key FROM cre_outreach_log WHERE call_date >= ? AND outcome != 'WhatsApp Sent'",
                 (cutoff_called,),
             ).fetchall()
         for rr in recent_rows:

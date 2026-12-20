@@ -34,6 +34,8 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState("");
+  const [waCopied, setWaCopied] = useState(false);
+  const [waLogging, setWaLogging] = useState(false);
 
   useEffect(() => {
     if (!vehKey) return;
@@ -96,7 +98,43 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
 
   const v = data?.vehicle;
   const wa = data?.whatsapp_previews?.[lang];
-  const waT5 = lang === "bn" ? data?.whatsapp_previews?.t5_bn : data?.whatsapp_previews?.t5_en;
+  const waT5 = data?.whatsapp_previews?.[`t5_${lang}`] || data?.whatsapp_previews?.t5_en;
+
+  async function handleCopyWa() {
+    if (!wa?.text) return;
+    try {
+      await navigator.clipboard.writeText(wa.text);
+      setWaCopied(true);
+      setTimeout(() => setWaCopied(false), 1800);
+    } catch (_) {}
+  }
+
+  async function handleLogWaSent(tplOverride) {
+    const targetPh = v?.owner_phone || v?.driver_phone;
+    if (!targetPh || !v) return;
+    setWaLogging(true);
+    try {
+      await api.logBulkWhatsapp({
+        items: [{
+          veh_key: v.veh_key,
+          phone_e164: targetPh,
+          bucket: v.priority_bucket,
+          template_code: tplOverride || wa?.template_code || "T1",
+        }],
+        campaign_id: activeCampaign?.id || null,
+        lang,
+        cre_name: creName || "Sefali",
+      });
+      setSavedMsg("Logged as WhatsApp Sent!");
+      const refreshed = await api.vehicleDetail(vehKey, activeCampaign?.id);
+      setData(refreshed);
+      if (onSaved) onSaved();
+    } catch (err) {
+      setSavedMsg(`Error: ${err.message}`);
+    } finally {
+      setWaLogging(false);
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-40 bg-slate-900/40 flex justify-end" onClick={onClose}>
@@ -303,6 +341,23 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
                   >
                     <ExternalLink className="w-3.5 h-3.5" /> Open in WhatsApp
                   </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyWa}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                  >
+                    {waCopied ? "Copied!" : "Copy Text"}
+                  </button>
+                  {(v?.owner_phone || v?.driver_phone) && (
+                    <button
+                      type="button"
+                      disabled={waLogging}
+                      onClick={() => handleLogWaSent()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-50 border border-teal-300 text-teal-800 text-xs font-semibold hover:bg-teal-100 disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> {waLogging ? "Logging..." : "Log as WA Sent"}
+                    </button>
+                  )}
                   {waT5 && (
                     <a
                       href={waT5.wa_me_url}
@@ -310,7 +365,7 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
                       rel="noreferrer"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 text-xs font-semibold hover:bg-emerald-50"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" /> Send T5 Maps + Offer Reply
+                      <ExternalLink className="w-3.5 h-3.5" /> T5 Maps + Offer Card
                     </a>
                   )}
                 </div>

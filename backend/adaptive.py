@@ -70,13 +70,14 @@ def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None =
     objections: dict[str, int] = defaultdict(int)
 
     for r in rows:
+        out = r["outcome"] or ""
+        if out == "WhatsApp Sent":
+            continue
         b = r["bucket"] or "P3"
         if b not in b_stats:
             b_stats[b] = {"calls": 0, "reached": 0, "successes": 0, "booked": 0, "verified": 0, "revenue": 0.0}
         st = b_stats[b]
         st["calls"] += 1
-
-        out = r["outcome"] or ""
         is_booked = out == "Booked"
         is_verified = bool(r["verified_conversion_jc_no"])
         is_reached = out not in ("Not Reachable", "Wrong Number")

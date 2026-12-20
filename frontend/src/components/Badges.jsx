@@ -70,6 +70,7 @@ export function CallStatusBadge({ vehicle }) {
 
   let color = "bg-slate-100 text-slate-700";
   if (out === "Booked") color = "bg-emerald-100 text-emerald-800";
+  else if (out === "WhatsApp Sent") color = "bg-teal-100 text-teal-800";
   else if (out === "Callback Scheduled") color = "bg-amber-100 text-amber-800";
   else if (out === "Vehicle Sold" || out === "Wrong Number") color = "bg-rose-100 text-rose-800";
   else if (out.startsWith("Servicing Elsewhere")) color = "bg-orange-100 text-orange-800";

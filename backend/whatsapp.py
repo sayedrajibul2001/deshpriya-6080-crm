@@ -1,6 +1,7 @@
 """WhatsApp template compliance engine, Owner/Driver CSV exports, and Daily Authority Report."""
 import csv
 import io
+import json
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from typing import Any
@@ -72,168 +73,355 @@ def validate_whatsapp_copy(text: str, is_cng_ev_bus: bool = False) -> tuple[bool
     return len(violations) == 0, violations
 
 
+OFFERS_SETTINGS_KEY = "whatsapp_offers_json"
+
+
+def _fmt_nice_date(ymd: str | None) -> str:
+    if not ymd:
+        return ""
+    try:
+        return datetime.strptime(ymd[:10], "%Y-%m-%d").strftime("%d %b %Y")
+    except ValueError:
+        return ymd
+
+
+def get_active_offers(
+    conn: sqlite3.Connection | None = None,
+    campaign_id: int | None = None,
+) -> dict[str, Any]:
+    """Load editable WhatsApp offers from app_settings, falling back to config defaults."""
+    data = {
+        "offer_en": OFFER_TEXT_EN,
+        "offer_bn": OFFER_TEXT_BN,
+        "offer_hi": OFFER_TEXT_HI,
+        "validity_text": "",
+        "sender_name": "Sefali",
+    }
+    campaign_name = None
+    camp_end = None
+
+    if conn is not None:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            (OFFERS_SETTINGS_KEY,),
+        ).fetchone()
+        if row and row["value"]:
+            try:
+                saved = json.loads(row["value"])
+                if isinstance(saved, dict):
+                    for k in ("offer_en", "offer_bn", "offer_hi", "validity_text", "sender_name"):
+                        if saved.get(k) is not None and str(saved.get(k)).strip() != "":
+                            data[k] = str(saved[k]).strip()
+                        elif k == "validity_text" and k in saved:
+                            data[k] = str(saved[k]).strip()
+            except Exception:
+                pass
+        if campaign_id is not None:
+            crow = conn.execute(
+                "SELECT name, end_date FROM campaigns WHERE id = ?",
+                (campaign_id,),
+            ).fetchone()
+            if crow:
+                campaign_name = crow["name"]
+                camp_end = crow["end_date"]
+
+    effective_validity = data["validity_text"] or (_fmt_nice_date(camp_end) if camp_end else "")
+    return {
+        **data,
+        "effective_validity": effective_validity,
+        "campaign_name": campaign_name,
+        "defaults": {
+            "offer_en": OFFER_TEXT_EN,
+            "offer_bn": OFFER_TEXT_BN,
+            "offer_hi": OFFER_TEXT_HI,
+            "validity_text": "",
+            "sender_name": "Sefali",
+        },
+    }
+
+
+def save_active_offers(
+    conn: sqlite3.Connection,
+    payload: dict[str, Any],
+    campaign_id: int | None = None,
+) -> dict[str, Any]:
+    """Validate and persist editable WhatsApp offers in app_settings (and align campaign.offer_note)."""
+    clean = {
+        "offer_en": (payload.get("offer_en") or "").strip(),
+        "offer_bn": (payload.get("offer_bn") or "").strip(),
+        "offer_hi": (payload.get("offer_hi") or "").strip(),
+        "validity_text": (payload.get("validity_text") or "").strip(),
+        "sender_name": (payload.get("sender_name") or "Sefali").strip() or "Sefali",
+    }
+    if not clean["offer_en"] or not clean["offer_bn"] or not clean["offer_hi"]:
+        raise ValueError("Offer text is required in English, Bengali, and Hindi.")
+
+    all_violations: list[str] = []
+    for field_name, val in clean.items():
+        if not val:
+            continue
+        ok, viols = validate_whatsapp_copy(val, is_cng_ev_bus=False)
+        if not ok:
+            all_violations.extend(f"[{field_name}] {v}" for v in viols)
+        if ADBLUE_DEF_REGEX.search(val):
+            all_violations.append(
+                f"[{field_name}] Global offer text cannot mention AdBlue/DEF (must stay safe for CNG/EV/Bus T8)."
+            )
+    if all_violations:
+        raise ValueError(" | ".join(all_violations))
+
+    conn.execute(
+        """
+        INSERT INTO app_settings(key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (OFFERS_SETTINGS_KEY, json.dumps(clean, ensure_ascii=False)),
+    )
+    if campaign_id is not None:
+        conn.execute(
+            "UPDATE campaigns SET offer_note = ? WHERE id = ?",
+            (clean["offer_en"], campaign_id),
+        )
+    return get_active_offers(conn, campaign_id=campaign_id)
+
+
 def render_template(
     template_code: str,
     lang: str = "en",
     vehicle: dict[str, Any] | None = None,
+    offers: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Render a calm, dignified, guardrail-compliant WhatsApp message for T1-T8."""
+    """Render a high-conversion, zero-reply self-contained WhatsApp message for T1-T8."""
     v = vehicle or {}
     is_ceb = bool(v.get("is_cng_ev_bus"))
     code = "T8" if is_ceb else (template_code or "T1").upper()
     if code not in {f"T{i}" for i in range(1, 9)}:
         code = "T1"
 
+    off = offers or {}
+    offer_en = (off.get("offer_en") or OFFER_TEXT_EN).strip()
+    offer_bn = (off.get("offer_bn") or OFFER_TEXT_BN).strip()
+    offer_hi = (off.get("offer_hi") or OFFER_TEXT_HI).strip()
+    validity = (off.get("effective_validity") or off.get("validity_text") or "").strip()
+    sender = (off.get("sender_name") or "Sefali").strip() or "Sefali"
+
     reg = v.get("reg_no") or v.get("chassis_no") or "your Eicher vehicle"
     model = v.get("model") or "Eicher"
-    cust = v.get("customer_name") or "Sir/Ma'am"
+    cust = (v.get("customer_name") or "Sir/Ma'am").strip()
     next_fs = v.get("next_fs_stage") or "Free Service"
+    fs_due_dt = _fmt_nice_date(v.get("predicted_next_fs_dt"))
     est_km = int(v.get("projected_odo") or 0)
     km_str = f"{est_km:,} km" if est_km > 0 else "current mileage"
+    major_due = bool(v.get("major_overhaul_due"))
+    major_items = (v.get("major_overhaul_items") or "").strip()
+    wty_days = v.get("warranty_cliff_days")
 
     if lang == "bn":
-        if code == "T4":
+        val_line = f"\n• *মেয়াদ:* {validity} পর্যন্ত" if validity else ""
+        action_block = (
+            f"🎁 *বিশেষ সার্ভিস অফার:*\n"
+            f"• {offer_bn}{val_line}\n\n"
+            f"📍 *{LOCATION_ANCHOR_BN}*\n"
+            f"ম্যাপ: {GOOGLE_MAPS_URL}\n"
+            f"📞 বুকিং: {CRE_WHATSAPP_DISPLAY} | ২৪×৭ হেল্পলাইন: {HELPLINE_DISPLAY}\n\n"
+            f"_রিপ্লাই দেওয়ার প্রয়োজন নেই — সরাসরি কল করুন বা ড্রাইভারকে ফরওয়ার্ড করে অগ্রাধিকার বে-তে সার্ভিস নিন।_"
+        )
+        if code == "T2":
             text = (
-                f"নমস্কার {cust}, আমি শেফালী বলছি — {BRAND_BN} ({LOCATION_ANCHOR_BN}) থেকে।\n"
-                f"আপনার {model} ({reg}) সম্প্রতি NH-116 হাইওয়ের কাছাকাছি চলাচল করছে দেখলাম।\n"
-                f"রুটিন চেকআপ বা সার্ভিসিংয়ের প্রয়োজন হলে আমাদের জানাবেন — বিস্তারিত ম্যাপ লোকেশন ও সার্ভিস অফার পাঠিয়ে দেব।"
+                f"*{reg} — জেনুইন পার্টস + ওয়ার্কশপ ফিটিং অফার*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"আমাদের তালিবাতা কাউন্টার থেকে জেনুইন পার্টস নেওয়ার জন্য ধন্যবাদ। বারবার সমস্যা এড়াতে প্রশিক্ষিত টেকনিশিয়ান দিয়ে আমাদের বে-তে ফিটিং ও পূর্ণ চেকআপ করান।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T3":
+            due_part = f" (সম্ভাব্য তারিখ: *{fs_due_dt}*)" if fs_due_dt else ""
+            text = (
+                f"*{reg} — {next_fs} ফ্রি সার্ভিস রিমাইন্ডার*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"আপনার {model}-এর *{next_fs}*{due_part} এখন আসন্ন (~{km_str})। ওয়ারেন্টি সুরক্ষিত রাখতে সময়মতো ফ্রি কুপনটি সম্পন্ন করুন।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T4":
+            text = (
+                f"*{reg} — NH-116 হাইওয়ে সার্ভিস সুবিধা*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"আপনার {model} নিয়মিত NH-116 (তালিবাতা) রুটে চলাচল করে। পরের হল্টে কোনো অপেক্ষা ছাড়াই অগ্রাধিকার বে-তে চেকআপ ও সার্ভিস করান — ম্যাপ ও অফার নিচে দেওয়া হলো।\n\n"
+                f"{action_block}"
             )
         elif code == "T5":
             text = (
-                f"ধন্যবাদ {cust}। আমাদের ওয়ার্কশপ: {BRAND_BN}, {LOCATION_ANCHOR_BN}।\n"
-                f"Google Maps লোকেশন: {GOOGLE_MAPS_URL}\n"
-                f"আপনার গাড়ি {reg}-এর জন্য বিশেষ সুবিধা: {OFFER_TEXT_BN}।\n"
-                f"সার্ভিস বুকিং: {CRE_WHATSAPP_DISPLAY} | ২৪×৭ হাইওয়ে ব্রেকডাউন: {HELPLINE_DISPLAY}"
-            )
-        elif code == "T8":
-            text = (
-                f"নমস্কার {cust}, {BRAND_BN} ({LOCATION_ANCHOR_BN}) থেকে।\n"
-                f"আপনার CNG/EV/বাস গাড়ি {model} ({reg})-এর নির্ধারিত মেইনটেন্যান্স ও সেফটি চেকআপের সময় হয়েছে।\n"
-                f"অফার: {OFFER_TEXT_BN}।\n"
-                f"Google Maps লোকেশন: {GOOGLE_MAPS_URL}\n"
-                f"বুকিং: {CRE_WHATSAPP_DISPLAY} | ব্রেকডাউন হেল্পলাইন: {HELPLINE_DISPLAY}"
-            )
-        elif code == "T2":
-            text = (
-                f"নমস্কার {cust}, {BRAND_BN} থেকে বলছি।\n"
-                f"আপনি সম্প্রতি আমাদের তালিবাতা কাউন্টার থেকে জেনুইন পার্টস নিয়েছেন — ধন্যবাদ।\n"
-                f"আমাদের প্রশিক্ষিত টেকনিশিয়ান দিয়ে ওয়ার্কশপ বে-তে সার্ভিস করালে পাচ্ছেন: {OFFER_TEXT_BN}।\n"
-                f"Google Maps লোকেশন: {GOOGLE_MAPS_URL} | বুকিং: {CRE_WHATSAPP_DISPLAY}"
-            )
-        elif code == "T3":
-            text = (
-                f"নমস্কার {cust}, {BRAND_BN} ({LOCATION_ANCHOR_BN}) থেকে।\n"
-                f"আপনার {model} ({reg})-এর {next_fs} এখন আসন্ন। ওয়ারেন্টি সুরক্ষিত রাখতে সময়মতো ফ্রি সার্ভিস করিয়ে নিন।\n"
-                f"সঙ্গে পাচ্ছেন: {OFFER_TEXT_BN}।\n"
-                f"Google Maps লোকেশন: {GOOGLE_MAPS_URL} | বুকিং: {CRE_WHATSAPP_DISPLAY}"
-            )
-        else:
-            text = (
-                f"নমস্কার {cust}, {BRAND_BN} ({LOCATION_ANCHOR_BN}) থেকে।\n"
-                f"আপনার {model} ({reg}) (~{km_str}) এখন প্রিভেন্টিভ মেইনটেন্যান্স (PM) চেকআপের জন্য উপযুক্ত সময়ে রয়েছে।\n"
-                f"অফার: {OFFER_TEXT_BN}।\n"
-                f"Google Maps লোকেশন: {GOOGLE_MAPS_URL}\n"
-                f"স্লট বুকিং: {CRE_WHATSAPP_DISPLAY} | ২৪×৭ হেল্পলাইন: {HELPLINE_DISPLAY}"
-            )
-    elif lang == "hi":
-        if code == "T4":
-            text = (
-                f"नमस्ते {cust}, {BRAND_HI} ({LOCATION_ANCHOR_HI}) से शेफाली बात कर रही हूँ।\n"
-                f"आपकी गाड़ी {model} ({reg}) NH-116 कॉरिडोर के पास चल रही है।\n"
-                f"यदि रूटीन चेकअप या सर्विस की आवश्यकता हो तो कृपया बताएं, हम आपको मैप लोकेशन और सर्विस ऑफर भेज देंगे।"
-            )
-        elif code == "T5":
-            text = (
-                f"धन्यवाद {cust}। वर्कशॉप: {BRAND_HI}, {LOCATION_ANCHOR_HI}।\n"
-                f"Google Maps मैप लोकेशन: {GOOGLE_MAPS_URL}\n"
-                f"गाड़ी {reg} के लिए विशेष सुविधा: {OFFER_TEXT_HI}।\n"
-                f"बुकिंग व्हाट्सएप: {CRE_WHATSAPP_DISPLAY} | 24×7 हेल्पलाइन: {HELPLINE_DISPLAY}"
-            )
-        elif code == "T8":
-            text = (
-                f"नमस्ते {cust}, {BRAND_HI} ({LOCATION_ANCHOR_HI}) से।\n"
-                f"आपकी CNG/EV/बस गाड़ी {model} ({reg}) की नियमित मेंटेनेंस और सेफ्टी जांच का समय हो गया है।\n"
-                f"ऑफर: {OFFER_TEXT_HI}।\n"
-                f"Google Maps मैप लोकेशन: {GOOGLE_MAPS_URL}\n"
-                f"बुकिंग: {CRE_WHATSAPP_DISPLAY} | 24×7 हेल्पलाइन: {HELPLINE_DISPLAY}"
-            )
-        elif code == "T2":
-            text = (
-                f"नमस्ते {cust}, {BRAND_HI} ({LOCATION_ANCHOR_HI}) से।\n"
-                f"हमारे काउंटर से असली ईचर पार्ट्स लेने के लिए धन्यवाद। हमारी वर्कशॉप बे में फिटिंग और चेकअप पर पाएं: {OFFER_TEXT_HI}।\n"
-                f"Google Maps मैप लोकेशन: {GOOGLE_MAPS_URL} | बुकिंग: {CRE_WHATSAPP_DISPLAY}"
-            )
-        elif code == "T3":
-            text = (
-                f"नमस्ते {cust}, {BRAND_HI} ({LOCATION_ANCHOR_HI}) से।\n"
-                f"आपकी {model} ({reg}) की {next_fs} ड्यू हो रही है। वारंटी सुरक्षित रखने के लिए समय पर सर्विस कराएं।\n"
-                f"साथ में लाभ: {OFFER_TEXT_HI}।\n"
-                f"Google Maps मैप लोकेशन: {GOOGLE_MAPS_URL} | बुकिंग: {CRE_WHATSAPP_DISPLAY}"
-            )
-        else:
-            text = (
-                f"नमस्ते {cust}, {BRAND_HI} ({LOCATION_ANCHOR_HI}) से।\n"
-                f"आपकी {model} ({reg}) (~{km_str}) का प्रिवेंटिव मेंटेनेंस (PM) चेकअप ड्यू है।\n"
-                f"विशेष लाभ: {OFFER_TEXT_HI}।\n"
-                f"Google Maps मैप लोकेशन: {GOOGLE_MAPS_URL}\n"
-                f"बुकिंग: {CRE_WHATSAPP_DISPLAY} | 24×7 हेल्पलाइन: {HELPLINE_DISPLAY}"
-            )
-    else:
-        if code == "T4":
-            text = (
-                f"Namaskar {cust}, this is Sefali from {BRAND_EN}, {LOCATION_ANCHOR_EN}.\n"
-                f"We noticed your {model} ({reg}) operating along the NH-116 corridor near Talivata.\n"
-                f"Whenever your vehicle has a halt nearby, would you like us to share our Google Maps location and current service privilege?"
-            )
-        elif code == "T5":
-            text = (
-                f"Thank you, {cust}. Here are our workshop details for {BRAND_EN} ({LOCATION_ANCHOR_EN}):\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL}\n"
-                f"Privilege for {reg}: {OFFER_TEXT_EN}.\n"
-                f"Bay Booking / WhatsApp: {CRE_WHATSAPP_DISPLAY} | 24x7 NH-116 Breakdown Helpline: {HELPLINE_DISPLAY}"
-            )
-        elif code == "T8":
-            text = (
-                f"Namaskar {cust}, greeting from {BRAND_EN} ({LOCATION_ANCHOR_EN}).\n"
-                f"Your CNG/EV/Bus unit {model} ({reg}) is due for scheduled preventive checkup and safety inspection.\n"
-                f"Service privilege: {OFFER_TEXT_EN}.\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL}\n"
-                f"Bay Booking: {CRE_WHATSAPP_DISPLAY} | 24x7 Breakdown Helpline: {HELPLINE_DISPLAY}"
-            )
-        elif code == "T2":
-            text = (
-                f"Namaskar {cust}, thank you for sourcing genuine Eicher parts from {BRAND_EN} ({LOCATION_ANCHOR_EN}).\n"
-                f"For {reg}, our trained workshop technicians can complete your fitting and inspection with: {OFFER_TEXT_EN}.\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL} | Booking: {CRE_WHATSAPP_DISPLAY}"
-            )
-        elif code == "T3":
-            text = (
-                f"Namaskar {cust}, from {BRAND_EN} ({LOCATION_ANCHOR_EN}).\n"
-                f"Your {model} ({reg}) is approaching its {next_fs} milestone. Completing it on schedule keeps your factory warranty intact.\n"
-                f"Included offer: {OFFER_TEXT_EN}.\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL} | Bay Booking: {CRE_WHATSAPP_DISPLAY}"
+                f"*{reg} — অগ্রাধিকার বে ও লোকেশন কার্ড*\n"
+                f"{BRAND_BN}\n"
+                f"ড্রাইভারকে সরাসরি ফরওয়ার্ড করুন:\n\n"
+                f"{action_block}"
             )
         elif code == "T6":
             text = (
-                f"Namaskar {cust}, from {BRAND_EN} ({LOCATION_ANCHOR_EN}).\n"
-                f"We saw a recent gate appointment request for {model} ({reg}) that could not be completed. Let us reserve a convenient bay slot for you.\n"
-                f"Offer: {OFFER_TEXT_EN}.\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL} | Booking: {CRE_WHATSAPP_DISPLAY}"
+                f"*{reg} — আপনার অসম্পূর্ণ ভিজিটের জন্য অগ্রাধিকার স্লট*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"সম্প্রতি আপনার গাড়ির গেট এন্ট্রিটি অসম্পূর্ণ থেকে যাওয়ায় আমরা আন্তরিকভাবে দুঃখিত। আপনার সুবিধামতো সময়ে আমরা অগ্রাধিকার বে স্লট নিশ্চিত করছি।\n\n"
+                f"{action_block}"
             )
         elif code == "T7":
+            wty_txt = f"মাত্র *{wty_days} দিন*" if wty_days is not None else "শীঘ্রই"
             text = (
-                f"Namaskar {cust}, from {BRAND_EN} ({LOCATION_ANCHOR_EN}).\n"
-                f"Your {model} ({reg}) is within 60 days of its OEM Warranty milestone. We recommend a preventive warranty inspection.\n"
-                f"Privilege: {OFFER_TEXT_EN}.\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL} | Booking: {CRE_WHATSAPP_DISPLAY}"
+                f"*{reg} — জরুরি OEM ওয়ারেন্টি চেকআপ ({wty_txt} বাকি)*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"আপনার {model}-এর OEM ওয়ারেন্টি মেয়াদ শেষ হওয়ার আগে সম্পূর্ণ ফ্রি চেকআপ করিয়ে নিন, যাতে কোনো যোগ্য কাজ ওয়ারেন্টির আওতায় সম্পন্ন হয়।\n\n"
+                f"{action_block}"
             )
-        else:  # T1 default PM / Overhaul
+        elif code == "T8":
             text = (
-                f"Namaskar {cust}, greeting from {BRAND_EN} ({LOCATION_ANCHOR_EN}).\n"
-                f"Your {model} ({reg}) (~{km_str}) is in the scheduled Preventive Maintenance window.\n"
-                f"Workshop privilege: {OFFER_TEXT_EN}.\n"
-                f"Google Maps location: {GOOGLE_MAPS_URL}\n"
-                f"Bay Booking: {CRE_WHATSAPP_DISPLAY} | 24x7 NH-116 Helpline: {HELPLINE_DISPLAY}"
+                f"*{reg} — CNG/EV/বাস প্রিভেন্টিভ ও সেফটি চেকআপ*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"আপনার {model} (~{km_str}) এখন নির্ধারিত মেইনটেন্যান্স ও সেফটি চেকআপের জন্য উপযুক্ত সময়ে রয়েছে। সুরক্ষিত ও নির্বিঘ্ন চলাচলের জন্য আজই স্লট বুক করুন।\n\n"
+                f"{action_block}"
+            )
+        else:  # T1 Paid PM / Major Overhaul / Win-Back
+            maj_line = f"\n• নির্ধারিত মেজর কাজ: *{major_items}*" if (major_due and major_items) else ""
+            text = (
+                f"*{reg} — প্রিভেন্টিভ মেইনটেন্যান্স (PM) অ্যালার্ট*\n"
+                f"নমস্কার {cust}, {BRAND_BN} থেকে {sender} বলছি।\n\n"
+                f"আপনার {model} (~{km_str}) এখন সার্ভিসিংয়ের উপযুক্ত সময়ে রয়েছে। সময়মতো সার্ভিস করলে ব্রেকডাউন কমে এবং মাইলেজ সুরক্ষিত থাকে।{maj_line}\n\n"
+                f"{action_block}"
+            )
+    elif lang == "hi":
+        val_line = f"\n• *वैधता:* {validity} तक" if validity else ""
+        action_block = (
+            f"🎁 *विशेष सर्विस ऑफर:*\n"
+            f"• {offer_hi}{val_line}\n\n"
+            f"📍 *{LOCATION_ANCHOR_HI}*\n"
+            f"मैप: {GOOGLE_MAPS_URL}\n"
+            f"📞 बुकिंग: {CRE_WHATSAPP_DISPLAY} | 24×7 हेल्पलाइन: {HELPLINE_DISPLAY}\n\n"
+            f"_रिप्लाई करने की ज़रूरत नहीं — सीधे कॉल करें या यह मैसेज ड्राइवर को फॉरवर्ड कर प्राथमिकता बे में एंट्री पाएं।_"
+        )
+        if code == "T2":
+            text = (
+                f"*{reg} — असली पार्ट्स + वर्कशॉप फिटिंग ऑफर*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"हमारे तालिवाता काउंटर से असली ईचर पार्ट्स लेने के लिए धन्यवाद। बार-बार खराबी से बचने के लिए प्रशिक्षित टेक्नीशियन से हमारी बे में फिटिंग और पूरी जांच कराएं।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T3":
+            due_part = f" (अनुमानित तिथि: *{fs_due_dt}*)" if fs_due_dt else ""
+            text = (
+                f"*{reg} — {next_fs} फ्री सर्विस रिमाइंडर*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"आपकी {model} की *{next_fs}*{due_part} ड्यू हो रही है (~{km_str})। वारंटी सुरक्षित रखने के लिए समय पर फ्री कूपन पूरा कराएं।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T4":
+            text = (
+                f"*{reg} — NH-116 हाईवे सर्विस सुविधा*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"आपकी {model} नियमित रूप से NH-116 (तालिवाता) रूट पर चलती है। अगले हॉल्ट पर प्राथमिकता बे में चेकअप और सर्विस कराएं — मैप और ऑफर नीचे दिए गए हैं।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T5":
+            text = (
+                f"*{reg} — प्राथमिकता बे और लोकेशन कार्ड*\n"
+                f"{BRAND_HI}\n"
+                f"ड्राइवर को सीधे फॉरवर्ड करें:\n\n"
+                f"{action_block}"
+            )
+        elif code == "T6":
+            text = (
+                f"*{reg} — आपकी पिछली अधूरी विज़िट के लिए प्राथमिकता स्लॉट*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"हाल ही में आपकी गाड़ी की गेट एंट्री पूरी नहीं हो सकी, इसके लिए हमें खेद है। हम आपके सुविधाजनक समय पर प्राथमिकता बे स्लॉट आरक्षित कर रहे हैं।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T7":
+            wty_txt = f"केवल *{wty_days} दिन*" if wty_days is not None else "जल्द"
+            text = (
+                f"*{reg} — ज़रूरी OEM वारंटी जांच ({wty_txt} शेष)*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"आपकी {model} की OEM वारंटी समाप्त होने से पहले पूरी जांच करा लें, ताकि योग्य कार्य वारंटी में ही कवर हो सकें।\n\n"
+                f"{action_block}"
+            )
+        elif code == "T8":
+            text = (
+                f"*{reg} — CNG/EV/बस प्रिवेंटिव एवं सेफ्टी जांच*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"आपकी {model} (~{km_str}) नियमित मेंटेनेंस और सेफ्टी जांच के लिए ड्यू है। सुरक्षित व निर्बाध संचालन के लिए आज ही स्लॉट बुक करें।\n\n"
+                f"{action_block}"
+            )
+        else:  # T1 Paid PM / Major Overhaul / Win-Back
+            maj_line = f"\n• प्रमुख ओवरहॉल कार्य: *{major_items}*" if (major_due and major_items) else ""
+            text = (
+                f"*{reg} — प्रिवेंटिव मेंटेनेंस (PM) अलर्ट*\n"
+                f"नमस्ते {cust}, {BRAND_HI} से {sender} बात कर रही हूँ।\n\n"
+                f"आपकी {model} (~{km_str}) सर्विसिंग के सही समय पर है। समय पर PM से ब्रेकडाउन का खतरा कम होता है और माइलेज बेहतर रहता है।{maj_line}\n\n"
+                f"{action_block}"
+            )
+    else:
+        val_line = f"\n• *Valid till:* {validity}" if validity else ""
+        action_block = (
+            f"🎁 *Active Workshop Privilege:*\n"
+            f"• {offer_en}{val_line}\n\n"
+            f"📍 *{LOCATION_ANCHOR_EN}*\n"
+            f"Maps: {GOOGLE_MAPS_URL}\n"
+            f"📞 Booking: {CRE_WHATSAPP_DISPLAY} | 24x7 Helpline: {HELPLINE_DISPLAY}\n\n"
+            f"_No need to reply — tap to call {CRE_WHATSAPP_DISPLAY} or forward this message to your driver for direct priority bay entry._"
+        )
+        if code == "T2":
+            text = (
+                f"*{reg} — Genuine Parts + Bay Fitting Offer*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"Thank you for buying genuine Eicher spares from our Talivata counter. Protect your uptime by having our trained technicians fit & inspect {reg} inside our workshop bay.\n\n"
+                f"{action_block}"
+            )
+        elif code == "T3":
+            due_part = f" (expected *{fs_due_dt}*)" if fs_due_dt else ""
+            text = (
+                f"*{reg} — {next_fs} Free Service Due*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"Your {model} is approaching *{next_fs}*{due_part} at ~{km_str}. Completing your free coupon on schedule keeps your factory OEM warranty intact.\n\n"
+                f"{action_block}"
+            )
+        elif code == "T4":
+            text = (
+                f"*{reg} — NH-116 Priority Highway Service*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"Your {model} operates regularly along NH-116 near Talivata. On the next halt, send your truck straight to our priority bay — full offer & highway map are below.\n\n"
+                f"{action_block}"
+            )
+        elif code == "T5":
+            text = (
+                f"*{reg} — Priority Bay & Maps Card*\n"
+                f"{BRAND_EN}\n"
+                f"Forward directly to your driver:\n\n"
+                f"{action_block}"
+            )
+        elif code == "T6":
+            text = (
+                f"*{reg} — Priority Slot for Your Recent Visit*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"We noticed a recent gate entry for {model} ({reg}) could not be completed. We apologize for the inconvenience and have reserved priority bay support at your convenience.\n\n"
+                f"{action_block}"
+            )
+        elif code == "T7":
+            wty_txt = f"*{wty_days} days left*" if wty_days is not None else "expiring soon"
+            text = (
+                f"*{reg} — Urgent OEM Warranty Check ({wty_txt})*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"Your {model} is nearing its OEM warranty expiry. Bring it in for a preventive checkup now so any eligible issues are addressed under warranty before cutoff.\n\n"
+                f"{action_block}"
+            )
+        elif code == "T8":
+            text = (
+                f"*{reg} — CNG/EV/Bus Safety & PM Checkup*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"Your {model} (~{km_str}) is due for scheduled preventive maintenance and safety inspection. Book a priority bay slot to keep fleet uptime high.\n\n"
+                f"{action_block}"
+            )
+        else:  # T1 Paid PM / Major Overhaul / Win-Back
+            maj_line = f"\n• Due overhaul items: *{major_items}*" if (major_due and major_items) else ""
+            text = (
+                f"*{reg} — Preventive Maintenance (PM) Due*\n"
+                f"Namaskar {cust}, {sender} from {BRAND_EN}.\n\n"
+                f"Your {model} (~{km_str}) is right in its scheduled PM window. Timely service prevents costly highway breakdowns and protects fuel economy.{maj_line}\n\n"
+                f"{action_block}"
             )
 
     ok, violations = validate_whatsapp_copy(text, is_cng_ev_bus=is_ceb)
@@ -253,13 +441,190 @@ def render_template(
     }
 
 
+def build_bulk_whatsapp_queue(
+    conn: sqlite3.Connection,
+    source: str = "pm_major",
+    bucket: str = "ALL",
+    focus: str = "pm_major",
+    queue_type: str = "owners",
+    lang: str = "en",
+    limit: int = 50,
+    skip_already_sent: bool = True,
+    campaign_id: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Build a deduplicated, guardrail-checked Bulk WhatsApp queue with campaign sent tracking."""
+    offers = get_active_offers(conn, campaign_id=campaign_id)
+    active_bl = {
+        r["phone_e164"]
+        for r in conn.execute("SELECT phone_e164 FROM phone_blacklist WHERE status='active'").fetchall()
+    }
+
+    sent_vehs: set[str] = set()
+    sent_phones: set[str] = set()
+    if campaign_id is not None:
+        for sr in conn.execute(
+            """
+            SELECT veh_key, contact_phone FROM cre_outreach_log
+            WHERE campaign_id = ? AND outcome IN ('WhatsApp Sent', 'Booked')
+            """,
+            (campaign_id,),
+        ).fetchall():
+            if sr["veh_key"]:
+                sent_vehs.add(sr["veh_key"])
+            if sr["contact_phone"]:
+                sent_phones.add(sr["contact_phone"])
+
+    # Gather owner phones globally across eligible vehicles so drivers never overlap owners
+    owner_phones_seen: set[str] = {
+        r["owner_phone"]
+        for r in conn.execute(
+            """
+            SELECT DISTINCT owner_phone FROM vehicles_master
+            WHERE is_vecv_oem = 0 AND is_b2b_quarantined = 0
+              AND owner_phone IS NOT NULL AND owner_phone != ''
+            """
+        ).fetchall()
+        if r["owner_phone"] not in active_bl
+    }
+
+    if source == "campaign_optimizer":
+        from backend.analytics import get_campaign_conversion_optimizer
+        opt = get_campaign_conversion_optimizer(
+            conn,
+            start_date=start_date,
+            end_date=end_date,
+            daily_cap=min(200, max(20, limit)),
+            focus=focus,
+            include_sundays=True,
+            bundle_by_owner=True,
+            campaign_id=campaign_id,
+        )
+        raw_rows = opt["items"]
+    elif source == "pm_major":
+        raw_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM vehicles_master
+                WHERE is_vecv_oem = 0 AND is_b2b_quarantined = 0
+                  AND is_6080_vehicle = 1
+                  AND next_fs_stage IS NULL
+                  AND COALESCE(priority_bucket, '') != 'P4'
+                  AND COALESCE(pm_status, '') != 'Dormant (>2yr)'
+                  AND (pm_status IN ('PM Due Window', 'Overdue / Slipping') OR major_overhaul_due = 1)
+                  AND (last_disposition IS NULL OR last_disposition != 'Vehicle Sold')
+                ORDER BY major_overhaul_due DESC, priority_rank_score DESC
+                """
+            ).fetchall()
+        ]
+    elif source == "next_fs":
+        raw_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM vehicles_master
+                WHERE is_vecv_oem = 0 AND is_b2b_quarantined = 0
+                  AND next_fs_stage IS NOT NULL AND predicted_next_fs_dt IS NOT NULL
+                  AND (last_disposition IS NULL OR last_disposition != 'Vehicle Sold')
+                ORDER BY predicted_next_fs_dt ASC, days_25km_1y DESC
+                """
+            ).fetchall()
+        ]
+    else:  # bucket
+        where = [
+            "is_vecv_oem = 0",
+            "is_b2b_quarantined = 0",
+            "priority_bucket IS NOT NULL",
+            "(last_disposition IS NULL OR last_disposition != 'Vehicle Sold')",
+        ]
+        params: list[Any] = []
+        if bucket and bucket.upper() != "ALL":
+            where.append("priority_bucket = ?")
+            params.append(bucket.upper())
+        raw_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM vehicles_master WHERE {' AND '.join(where)} ORDER BY priority_bucket ASC, priority_rank_score DESC",
+                params,
+            ).fetchall()
+        ]
+
+    items: list[dict[str, Any]] = []
+    seen_phones: set[str] = set()
+    skipped_sent = 0
+
+    for r in raw_rows:
+        if queue_type == "owners":
+            phone = r.get("owner_phone")
+        else:
+            phone = r.get("driver_phone")
+            if phone and phone in owner_phones_seen:
+                continue
+
+        if not phone or phone in active_bl or len(phone) != 12 or not phone.startswith("91"):
+            continue
+        if phone in seen_phones:
+            continue
+
+        already_sent = (r.get("veh_key") in sent_vehs) or (phone in sent_phones)
+        if skip_already_sent and already_sent:
+            skipped_sent += 1
+            continue
+
+        seen_phones.add(phone)
+        tpl_code = "T8" if r.get("is_cng_ev_bus") else (r.get("recommended_template") or "T1")
+        if source == "pm_major" and not r.get("is_cng_ev_bus"):
+            tpl_code = "T1"
+        elif source == "next_fs" and not r.get("is_cng_ev_bus"):
+            tpl_code = "T3"
+
+        v_copy = {**r, "owner_phone": phone if queue_type == "owners" else None, "driver_phone": phone if queue_type == "drivers" else None}
+        rendered = render_template(tpl_code, lang=lang, vehicle=v_copy, offers=offers)
+        items.append({
+            "veh_key": r.get("veh_key"),
+            "reg_no": r.get("reg_no") or "",
+            "chassis_no": r.get("chassis_no") or "",
+            "customer_name": r.get("customer_name") or "",
+            "model": r.get("model") or "",
+            "priority_bucket": r.get("priority_bucket") or "",
+            "phone_e164": phone,
+            "role": "OWNER" if queue_type == "owners" else "DRIVER",
+            "template_code": rendered["template_code"],
+            "is_cng_ev_bus": int(bool(r.get("is_cng_ev_bus"))),
+            "next_fs_stage": r.get("next_fs_stage"),
+            "pm_status": r.get("pm_status"),
+            "major_overhaul_due": int(bool(r.get("major_overhaul_due"))),
+            "est_ticket_inr": round(float(r.get("est_ticket_inr") or 0)),
+            "already_sent": already_sent,
+            "message_text": rendered["text"],
+            "wa_me_url": f"https://wa.me/{phone}?text={quote(rendered['text'])}",
+        })
+        if len(items) >= limit:
+            break
+
+    return {
+        "source": source,
+        "queue_type": queue_type,
+        "lang": lang,
+        "count": len(items),
+        "skipped_already_sent": skipped_sent,
+        "ist_lock": get_ist_lock_status(),
+        "offers": offers,
+        "items": items,
+    }
+
+
 def build_whatsapp_export_rows(
     conn: sqlite3.Connection,
     queue_type: str = "owners",
     bucket: str | None = None,
     lang: str = "en",
+    campaign_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Build Owner or Driver WhatsApp export rows with strict zero-overlap and T8 guardrails."""
+    """Build Owner or Driver WhatsApp export rows with strict zero-overlap, live offers, and T8 guardrails."""
+    offers = get_active_offers(conn, campaign_id=campaign_id)
     active_bl = {
         r["phone_e164"]
         for r in conn.execute("SELECT phone_e164 FROM phone_blacklist WHERE status='active'").fetchall()
@@ -310,7 +675,7 @@ def build_whatsapp_export_rows(
         seen_target_phones.add(phone)
 
         tpl_code = "T8" if r.get("is_cng_ev_bus") else (r.get("recommended_template") or "T1")
-        rendered = render_template(tpl_code, lang=lang, vehicle=r)
+        rendered = render_template(tpl_code, lang=lang, vehicle=r, offers=offers)
         export_rows.append({
             "phone_e164": phone,
             "role": "OWNER" if queue_type == "owners" else "DRIVER",
@@ -335,9 +700,10 @@ def export_whatsapp_csv(
     queue_type: str = "owners",
     bucket: str | None = None,
     lang: str = "en",
+    campaign_id: int | None = None,
 ) -> str:
     """Serialize compliant WhatsApp export queue to CSV string."""
-    rows = build_whatsapp_export_rows(conn, queue_type=queue_type, bucket=bucket, lang=lang)
+    rows = build_whatsapp_export_rows(conn, queue_type=queue_type, bucket=bucket, lang=lang, campaign_id=campaign_id)
     buf = io.StringIO()
     fieldnames = [
         "phone_e164",

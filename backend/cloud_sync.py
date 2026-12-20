@@ -103,6 +103,11 @@ CREATE TABLE IF NOT EXISTS cloud_entity_merges (
     resolved_at TEXT,
     PRIMARY KEY (cust_id_a, cust_id_b)
 );
+
+CREATE TABLE IF NOT EXISTS cloud_app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -209,6 +214,9 @@ def restore_from_cloud_on_startup(db_path: Path | str = DB_PATH) -> dict[str, An
             cur.execute("SELECT cust_id_a, cust_id_b, status, resolved_at FROM cloud_entity_merges")
             cloud_merges = cur.fetchall()
 
+            cur.execute("SELECT key, value FROM cloud_app_settings")
+            cloud_settings = cur.fetchall()
+
     with db_session(target) as conn:
         if cloud_campaigns:
             conn.executemany(
@@ -292,6 +300,15 @@ def restore_from_cloud_on_startup(db_path: Path | str = DB_PATH) -> dict[str, An
                     "UPDATE entity_merge_candidates SET status=?, resolved_at=? WHERE cust_id_a=? AND cust_id_b=?",
                     (st, res_at, ca, cb),
                 )
+
+        if cloud_settings:
+            conn.executemany(
+                """
+                INSERT INTO app_settings(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                cloud_settings,
+            )
 
     return {
         "cloud_enabled": True,
@@ -455,6 +472,25 @@ def sync_entity_merge_to_cloud(conn: sqlite3.Connection, candidate_id: int) -> N
                 ON CONFLICT(cust_id_a, cust_id_b) DO UPDATE SET
                     status = EXCLUDED.status,
                     resolved_at = EXCLUDED.resolved_at
+                """,
+                tuple(row),
+            )
+
+
+def sync_app_setting_to_cloud(conn: sqlite3.Connection, key: str) -> None:
+    if not is_cloud_enabled():
+        return
+    row = conn.execute("SELECT key, value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return
+    ensure_cloud_schema()
+    with _pg_connect() as pg:
+        with pg.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO cloud_app_settings(key, value)
+                VALUES (%s, %s)
+                ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value
                 """,
                 tuple(row),
             )
