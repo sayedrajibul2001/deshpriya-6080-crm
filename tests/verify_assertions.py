@@ -501,6 +501,33 @@ def run_all_assertions() -> None:
             )
         print(f"[PASS] 9o. Bulk WhatsApp queue, CSV export & sent-tracking OK (batch={len(bq_items)}, 0 dupes, 0 FS)")
 
+        # 9p. Smart Auto Language Selection (EN/BN/HI) unit + API checks
+        from backend.whatsapp import detect_preferred_language
+        assert detect_preferred_language({"reg_no": "WB29C1234", "customer_name": "RAMESH MAITY"}, "owners")[0] == "bn"
+        assert detect_preferred_language({"reg_no": "WB29C1234", "customer_name": "ABC LOGISTICS PVT LTD"}, "owners")[0] == "en"
+        assert detect_preferred_language({"reg_no": "UP14AB1234", "customer_name": "SHYAM TRANSPORT"}, "owners")[0] == "hi"
+        assert detect_preferred_language({"reg_no": "NL01AH4718", "customer_name": "RAJESH YADAV"}, "owners")[0] == "hi"
+        assert detect_preferred_language({"reg_no": "MH12AB1234", "customer_name": "SUNIL PATIL"}, "owners")[0] == "en"
+        assert detect_preferred_language({"reg_no": "MH12AB1234", "customer_name": "SUNIL PATIL"}, "drivers")[0] == "hi"
+        assert detect_preferred_language({"reg_no": "", "customer_name": "SANTANU MONDAL"}, "owners")[0] == "bn"
+
+        r_auto_q = client.get(f"/api/whatsapp/bulk-queue?source=bucket&bucket=ALL&lang=auto&limit=30&campaign_id={c1_id_for_bulk}")
+        assert r_auto_q.status_code == 200
+        auto_data = r_auto_q.json()
+        assert "lang_breakdown" in auto_data and len(auto_data["items"]) > 0
+        for it in auto_data["items"]:
+            assert it.get("lang") in ("en", "bn", "hi")
+            assert it.get("lang_reason")
+            ok_a, viol_a = validate_whatsapp_copy(it["message_text"], is_cng_ev_bus=bool(it["is_cng_ev_bus"]))
+            assert ok_a, f"Auto-lang guardrail violation: {viol_a}"
+            assert all(ord(ch) <= 0xFFFF for ch in it["message_text"]), "Non-BMP emoji in auto-lang message"
+
+        r_vd_auto = client.get(f"/api/vehicles/{sample_vk}")
+        assert r_vd_auto.status_code == 200
+        assert r_vd_auto.json().get("recommended_lang") in ("en", "bn", "hi")
+        assert r_vd_auto.json().get("recommended_lang_reason")
+        print(f"[PASS] 9p. Auto language selection OK (mix={auto_data['lang_breakdown']})")
+
         r_spa = client.get("/")
         assert r_spa.status_code == 200 and "Deshpriya Engineering (6080)" in r_spa.text
         print("[PASS] 9i. React SPA production bundle served at GET /")

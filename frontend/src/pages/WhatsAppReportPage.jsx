@@ -107,7 +107,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
   const [bBucket, setBBucket] = useState("ALL");
   const [bFocus, setBFocus] = useState(activeCampaign?.focus || "pm_major");
   const [bQueueType, setBQueueType] = useState("owners");
-  const [bLang, setBLang] = useState("en");
+  const [bLang, setBLang] = useState("auto");
   const [bLimit, setBLimit] = useState(50);
   const [bSkipSent, setBSkipSent] = useState(true);
   const [bulkData, setBulkData] = useState({ items: [], count: 0, skipped_already_sent: 0, ist_lock: null });
@@ -175,9 +175,10 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
           phone_e164: item.phone_e164,
           bucket: item.priority_bucket,
           template_code: item.template_code,
+          lang: item.lang || bLang,
         }],
         campaign_id: activeCampaign?.id || null,
-        lang: bLang,
+        lang: item.lang || bLang,
         cre_name: currentUser?.display_name || "Sefali",
       });
       setSessionSent((prev) => new Set(prev).add(item.phone_e164));
@@ -208,6 +209,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
           phone_e164: it.phone_e164,
           bucket: it.priority_bucket,
           template_code: it.template_code,
+          lang: it.lang || bLang,
         })),
         campaign_id: activeCampaign?.id || null,
         lang: bLang,
@@ -275,7 +277,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
   const [copied, setCopied] = useState(false);
 
   const [expBucket, setExpBucket] = useState("ALL");
-  const [expLang, setExpLang] = useState("en");
+  const [expLang, setExpLang] = useState("auto");
 
   useEffect(() => {
     if (subTab !== "reports") return;
@@ -383,6 +385,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 mb-1">Language</label>
               <select value={bLang} onChange={(e) => setBLang(e.target.value)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+                <option value="auto">Auto (Smart EN/BN/HI)</option>
                 <option value="en">English</option>
                 <option value="bn">Bengali (বাংলা)</option>
                 <option value="hi">Hindi (हिन्दी)</option>
@@ -416,6 +419,11 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
               </div>
               <div className="text-[11px] text-emerald-800">
                 Every message includes the vehicle no, active offer, Google Maps link, direct call number, and a no-reply-needed action footer.
+                {bLang === "auto" && bulkData.lang_breakdown && (
+                  <span className="ml-2 font-semibold text-emerald-950">
+                    • Auto Mix: BN {bulkData.lang_breakdown.bn || 0} | HI {bulkData.lang_breakdown.hi || 0} | EN {bulkData.lang_breakdown.en || 0}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -505,9 +513,25 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
                           </td>
                           <td className="px-3 py-2.5 font-mono text-slate-800 whitespace-nowrap">+{it.phone_e164}</td>
                           <td className="px-3 py-2.5">
-                            <span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${it.is_cng_ev_bus ? "bg-teal-100 text-teal-800" : "bg-indigo-50 text-indigo-800"}`}>
-                              {it.template_code}
-                            </span>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              <span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${it.is_cng_ev_bus ? "bg-teal-100 text-teal-800" : "bg-indigo-50 text-indigo-800"}`}>
+                                {it.template_code}
+                              </span>
+                              {it.lang && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                    it.lang === "bn"
+                                      ? "bg-amber-100 text-amber-800"
+                                      : it.lang === "hi"
+                                      ? "bg-orange-100 text-orange-800"
+                                      : "bg-sky-100 text-sky-800"
+                                  }`}
+                                  title={it.lang_reason || "Auto-selected"}
+                                >
+                                  {it.lang}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="px-3 py-2.5 text-right font-semibold text-slate-700">{fmtINR(it.est_ticket_inr)}</td>
                           <td className="px-3 py-2.5">
@@ -808,6 +832,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">Template Language</label>
                 <select value={expLang} onChange={(e) => setExpLang(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs">
+                  <option value="auto">Auto (Smart EN/BN/HI)</option>
                   <option value="en">English</option>
                   <option value="bn">Bengali (বাংলা)</option>
                   <option value="hi">Hindi (हिन्दी)</option>

@@ -49,7 +49,10 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
     setCreName(defaultCre);
     api
       .vehicleDetail(vehKey, activeCampaign?.id)
-      .then((res) => setData(res))
+      .then((res) => {
+        setData(res);
+        if (res?.recommended_lang) setLang(res.recommended_lang);
+      })
       .catch(() => setData(null))
       .finally(() => setLoading(false));
   }, [vehKey, activeCampaign?.id]);
@@ -314,19 +317,29 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900">
                     <MessageSquare className="w-4 h-4" /> Guardrail-Checked WhatsApp ({wa.template_code})
                   </div>
-                  <div className="flex gap-1">
-                    {["en", "bn", "hi"].map((l) => (
-                      <button
-                        key={l}
-                        type="button"
-                        onClick={() => setLang(l)}
-                        className={`px-2 py-0.5 rounded text-xs font-semibold uppercase ${
-                          lang === l ? "bg-emerald-700 text-white" : "bg-white text-slate-700 border border-slate-200"
-                        }`}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {data?.recommended_lang && (
+                      <span
+                        className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-semibold"
+                        title="Auto-selected language based on RTO state, corporate signal, and name"
                       >
-                        {l}
-                      </button>
-                    ))}
+                        Auto: {data.recommended_lang.toUpperCase()} • {data.recommended_lang_reason}
+                      </span>
+                    )}
+                    <div className="flex gap-1">
+                      {["en", "bn", "hi"].map((l) => (
+                        <button
+                          key={l}
+                          type="button"
+                          onClick={() => setLang(l)}
+                          className={`px-2 py-0.5 rounded text-xs font-semibold uppercase ${
+                            lang === l ? "bg-emerald-700 text-white" : "bg-white text-slate-700 border border-slate-200"
+                          }`}
+                        >
+                          {l}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
                 <pre className="whitespace-pre-wrap text-xs text-slate-800 bg-white p-3 rounded-lg border border-emerald-100 font-sans">

@@ -68,6 +68,7 @@ from backend.schedules import get_oem_lubricant_quote
 from backend.whatsapp import (
     OFFERS_SETTINGS_KEY,
     build_bulk_whatsapp_queue,
+    detect_preferred_language,
     export_whatsapp_csv,
     generate_daily_authority_report,
     get_active_offers,
@@ -173,6 +174,7 @@ class BulkLogItem(BaseModel):
     phone_e164: str
     bucket: str | None = None
     template_code: str = "T1"
+    lang: str | None = None
 
 
 class BulkLogPayload(BaseModel):
@@ -906,6 +908,7 @@ def vehicle_detail(veh_key: str, campaign_id: int | None = Query(None)) -> dict[
 
         oem_quote = get_oem_lubricant_quote(v.get("platform") or "LD_DIESEL", bool(v.get("is_cng_ev_bus")))
         offers = get_active_offers(conn, campaign_id=campaign_id)
+        rec_lang, rec_lang_reason = detect_preferred_language(v, role="owners" if v.get("owner_phone") else "drivers")
         tpl_code = "T8" if v.get("is_cng_ev_bus") else (v.get("recommended_template") or "T1")
         wa_previews = {
             "en": render_template(tpl_code, "en", v, offers=offers),
@@ -926,6 +929,8 @@ def vehicle_detail(veh_key: str, campaign_id: int | None = Query(None)) -> dict[
         "oem_quote_items": oem_quote,
         "outreach_history": outreach,
         "phone_campaign_history": phone_campaign_history,
+        "recommended_lang": rec_lang,
+        "recommended_lang_reason": rec_lang_reason,
         "whatsapp_previews": wa_previews,
     }
 
@@ -1278,7 +1283,7 @@ def whatsapp_bulk_queue(
     bucket: str = Query("ALL"),
     focus: str = Query("pm_major"),
     queue_type: str = Query("owners"),
-    lang: str = Query("en"),
+    lang: str = Query("auto"),
     limit: int = Query(50, ge=1, le=250),
     skip_already_sent: bool = Query(True),
     campaign_id: int | None = Query(None),
@@ -1309,7 +1314,7 @@ def export_whatsapp_bulk_queue_csv(
     bucket: str = Query("ALL"),
     focus: str = Query("pm_major"),
     queue_type: str = Query("owners"),
-    lang: str = Query("en"),
+    lang: str = Query("auto"),
     limit: int = Query(50, ge=1, le=250),
     skip_already_sent: bool = Query(True),
     campaign_id: int | None = Query(None),
@@ -1334,7 +1339,7 @@ def export_whatsapp_bulk_queue_csv(
         )
     buf = io.StringIO()
     cols = [
-        "phone_e164", "role", "priority_bucket", "template_code", "is_cng_ev_bus",
+        "phone_e164", "role", "lang", "lang_reason", "priority_bucket", "template_code", "is_cng_ev_bus",
         "veh_key", "chassis_no", "reg_no", "customer_name", "model",
         "est_ticket_inr", "already_sent", "message_text", "wa_me_url",
     ]
@@ -1382,7 +1387,7 @@ def log_bulk_whatsapp(payload: BulkLogPayload) -> dict[str, Any]:
                     cdate,
                     payload.cre_name or "Sefali",
                     it.bucket or vm["priority_bucket"],
-                    f"Bulk WA ({it.template_code}/{payload.lang.upper()})",
+                    f"Bulk WA ({it.template_code}/{(it.lang or payload.lang).upper()})",
                 ),
             )
             did = int(cur.lastrowid)
@@ -1420,7 +1425,8 @@ def download_whatsapp_csv(
 def whatsapp_preview(
     veh_key: str,
     template: str = Query("T1"),
-    lang: str = Query("en"),
+    lang: str = Query("auto"),
+    role: str = Query("owners"),
     campaign_id: int | None = Query(None),
 ) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
@@ -1428,7 +1434,7 @@ def whatsapp_preview(
         if not row:
             raise HTTPException(status_code=404, detail="Vehicle not found")
         offers = get_active_offers(conn, campaign_id=campaign_id)
-        return render_template(template, lang, dict(row), offers=offers)
+        return render_template(template, lang, dict(row), offers=offers, role=role)
 
 
 @protected_router.get("/api/reports/daily-whatsapp")

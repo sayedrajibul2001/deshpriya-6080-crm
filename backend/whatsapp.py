@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from typing import Any
@@ -74,6 +75,79 @@ def validate_whatsapp_copy(text: str, is_cng_ev_bus: bool = False) -> tuple[bool
 
 
 OFFERS_SETTINGS_KEY = "whatsapp_offers_json"
+
+BENGALI_STATES = {"WB", "TR"}
+HINDI_HIGHWAY_STATES = {
+    "UP", "BR", "JH", "HR", "RJ", "MP", "CG", "DL", "UK", "HP", "PB", "CH", "JK", "NL", "AR", "OD",
+}
+ENGLISH_OWNER_STATES = {
+    "MH", "GJ", "KA", "TN", "AP", "TS", "TG", "KL", "GA", "PY", "AS", "ML", "MN", "MZ", "SK",
+}
+CORPORATE_NAME_RE = re.compile(
+    r"\b(PVT|PRIVATE|LTD|LIMITED|LLP|LOGISTICS|INFRA|PROJECTS|ENTERPRISES|ENTERPRISE|"
+    r"CORPORATION|CORP|INDUSTRIES|CONSTRUCTIONS|CONSTRUCTION|CARGO|CARRIERS|FREIGHT|"
+    r"ROADLINES|ROADWAYS|COLD\s+STORAGE|HOSPITAL|SCHOOL|COLLEGE|ACADEMY|TRUST|MUNICIPAL|"
+    r"GOVT|FOUNDATION|AGENCY|AGENCIES|TRADERS|TRADING|MOTORS|ENGINEERING|ENGINEERS|"
+    r"BUILDERS|DEVELOPERS|SOLUTIONS|SERVICES|CO\.?)\b",
+    re.IGNORECASE,
+)
+BENGALI_NAME_TOKENS = {
+    "MAITY", "JANA", "MANNA", "MONDAL", "MANDAL", "DAS", "SAHOO", "SAHU", "BERA",
+    "PRADHAN", "PATRA", "GHOSH", "ROY", "BOSE", "SEN", "DEY", "DUTTA", "SARKAR",
+    "CHAKRABORTY", "MUKHERJEE", "BANERJEE", "CHATTERJEE", "BHATTACHARYA", "BISWAS",
+    "HALDER", "HAZRA", "KARMAKAR", "KOLEY", "KUILA", "MAHATA", "MALLICK", "MALLIK",
+    "MIDYA", "NASKAR", "PAIK", "PAL", "PANDA", "PANJA", "PAUL", "SAHA", "SAMANTA",
+    "SANTRA", "MATIA", "BARIK", "GIRI", "DOLAI", "GHORAI", "BHOUMIK", "BHAUMIK",
+    "SAU", "DINDA", "METYA", "CHANDA", "KAYAL", "ADAK", "DHARA", "MAJHI", "NAYAK",
+    "KUNDU", "NANDA", "PARIA", "BARMAN", "MISTRY", "SHIT", "BAG", "MAL", "SK", "SHEIKH",
+}
+HINDI_NAME_TOKENS = {
+    "YADAV", "SINGH", "SHARMA", "VERMA", "GUPTA", "TIWARI", "PANDEY", "MISHRA",
+    "CHAUHAN", "PATEL", "JAISWAL", "AGARWAL", "AGRAWAL", "BANSAL", "GOYAL", "THAKUR",
+    "CHAUDHARY", "CHOUDHARY", "DUBEY", "SHUKLA", "SRIVASTAVA", "PRASAD", "PASWAN",
+    "MAHTO", "ANSARI", "QURESHI", "PATHAK", "DWIVEDI", "SOLANKI", "RATHORE", "MEHTA",
+    "SHAH", "JAIN", "RAJAK",
+}
+
+
+def detect_preferred_language(
+    vehicle: dict[str, Any] | None,
+    role: str = "owners",
+) -> tuple[str, str]:
+    """Deterministically select EN/BN/HI based on role, corporate fleet signal, RTO state, and surname."""
+    v = vehicle or {}
+    reg = (v.get("reg_no") or "").strip().upper()
+    st = reg[:2] if len(reg) >= 2 and reg[:2].isalpha() else ""
+    cust = (v.get("customer_name") or "").strip().upper()
+    tokens = set(re.findall(r"[A-Z]+", cust))
+    is_local = bool(v.get("is_local_medinipur"))
+    is_6080 = bool(v.get("is_6080_vehicle"))
+
+    if role == "drivers":
+        if st in BENGALI_STATES or is_local:
+            return "bn", f"{st or 'Local'} Driver"
+        if st in HINDI_HIGHWAY_STATES:
+            return "hi", f"{st} Highway Driver"
+        if not st and (tokens & BENGALI_NAME_TOKENS):
+            return "bn", "Local WB Driver"
+        return "hi", "Highway Driver Hindi"
+
+    # Owners routing: Corporate -> EN, WB/Local -> BN, Hindi highway states -> HI, other states -> EN
+    if cust and CORPORATE_NAME_RE.search(cust):
+        return "en", "Corporate Fleet"
+    if st in BENGALI_STATES or is_local:
+        return "bn", f"{st or 'Local'} RTO"
+    if st in HINDI_HIGHWAY_STATES:
+        return "hi", f"{st} RTO"
+    if st in ENGLISH_OWNER_STATES:
+        return "en", f"{st} RTO"
+    if tokens & BENGALI_NAME_TOKENS:
+        return "bn", "Bengali Name"
+    if tokens & HINDI_NAME_TOKENS:
+        return "hi", "Hindi Name"
+    if is_6080:
+        return "bn", "6080 Local Default"
+    return "en", "Default English"
 
 
 def _fmt_nice_date(ymd: str | None) -> str:
@@ -190,6 +264,7 @@ def render_template(
     lang: str = "en",
     vehicle: dict[str, Any] | None = None,
     offers: dict[str, Any] | None = None,
+    role: str = "owners",
 ) -> dict[str, Any]:
     """Render a high-conversion, zero-reply self-contained WhatsApp message for T1-T8."""
     v = vehicle or {}
@@ -197,6 +272,13 @@ def render_template(
     code = "T8" if is_ceb else (template_code or "T1").upper()
     if code not in {f"T{i}" for i in range(1, 9)}:
         code = "T1"
+
+    req_lang = (lang or "en").lower()
+    if req_lang == "auto":
+        lang, lang_reason = detect_preferred_language(v, role=role)
+    else:
+        lang = req_lang if req_lang in ("en", "bn", "hi") else "en"
+        lang_reason = "Manual"
 
     off = offers or {}
     offer_en = (off.get("offer_en") or OFFER_TEXT_EN).strip()
@@ -433,6 +515,7 @@ def render_template(
     return {
         "template_code": code,
         "lang": lang,
+        "lang_reason": lang_reason,
         "is_cng_ev_bus": is_ceb,
         "text": text,
         "wa_me_url": wa_url,
@@ -554,6 +637,7 @@ def build_bulk_whatsapp_queue(
     items: list[dict[str, Any]] = []
     seen_phones: set[str] = set()
     skipped_sent = 0
+    lang_breakdown: dict[str, int] = {"en": 0, "bn": 0, "hi": 0}
 
     for r in raw_rows:
         if queue_type == "owners":
@@ -581,7 +665,9 @@ def build_bulk_whatsapp_queue(
             tpl_code = "T3"
 
         v_copy = {**r, "owner_phone": phone if queue_type == "owners" else None, "driver_phone": phone if queue_type == "drivers" else None}
-        rendered = render_template(tpl_code, lang=lang, vehicle=v_copy, offers=offers)
+        rendered = render_template(tpl_code, lang=lang, vehicle=v_copy, offers=offers, role=queue_type)
+        r_lang = rendered["lang"]
+        lang_breakdown[r_lang] = lang_breakdown.get(r_lang, 0) + 1
         items.append({
             "veh_key": r.get("veh_key"),
             "reg_no": r.get("reg_no") or "",
@@ -591,6 +677,8 @@ def build_bulk_whatsapp_queue(
             "priority_bucket": r.get("priority_bucket") or "",
             "phone_e164": phone,
             "role": "OWNER" if queue_type == "owners" else "DRIVER",
+            "lang": r_lang,
+            "lang_reason": rendered["lang_reason"],
             "template_code": rendered["template_code"],
             "is_cng_ev_bus": int(bool(r.get("is_cng_ev_bus"))),
             "next_fs_stage": r.get("next_fs_stage"),
@@ -608,6 +696,7 @@ def build_bulk_whatsapp_queue(
         "source": source,
         "queue_type": queue_type,
         "lang": lang,
+        "lang_breakdown": lang_breakdown,
         "count": len(items),
         "skipped_already_sent": skipped_sent,
         "ist_lock": get_ist_lock_status(),
@@ -675,10 +764,12 @@ def build_whatsapp_export_rows(
         seen_target_phones.add(phone)
 
         tpl_code = "T8" if r.get("is_cng_ev_bus") else (r.get("recommended_template") or "T1")
-        rendered = render_template(tpl_code, lang=lang, vehicle=r, offers=offers)
+        rendered = render_template(tpl_code, lang=lang, vehicle=r, offers=offers, role=queue_type)
         export_rows.append({
             "phone_e164": phone,
             "role": "OWNER" if queue_type == "owners" else "DRIVER",
+            "lang": rendered["lang"],
+            "lang_reason": rendered["lang_reason"],
             "priority_bucket": r.get("priority_bucket"),
             "template_code": rendered["template_code"],
             "is_cng_ev_bus": int(bool(r.get("is_cng_ev_bus"))),
@@ -708,6 +799,8 @@ def export_whatsapp_csv(
     fieldnames = [
         "phone_e164",
         "role",
+        "lang",
+        "lang_reason",
         "priority_bucket",
         "template_code",
         "is_cng_ev_bus",
