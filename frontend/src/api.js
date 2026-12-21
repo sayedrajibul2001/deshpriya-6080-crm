@@ -111,6 +111,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listDispositions: () => req("/dispositions?limit=50"),
+  creAudit: (params = {}) => {
+    const sp = new URLSearchParams(params);
+    return req(`/cre-audit?${sp.toString()}`);
+  },
+  creAuditCsvUrl: (params = {}) => `/api/cre-audit/export?${new URLSearchParams(params).toString()}`,
   blacklist: () => req("/blacklist"),
   addBlacklist: (payload) =>
     req("/blacklist", {

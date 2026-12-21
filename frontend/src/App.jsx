@@ -12,6 +12,7 @@ import PMVehiclesPage from "./pages/PMVehiclesPage";
 import BestROIPage from "./pages/BestROIPage";
 import CampaignOptimizerPage from "./pages/CampaignOptimizerPage";
 import WhatsAppReportPage from "./pages/WhatsAppReportPage";
+import CRETrackerPage from "./pages/CRETrackerPage";
 import BlacklistEntitiesPage from "./pages/BlacklistEntitiesPage";
 import LoginPage from "./pages/LoginPage";
 import UsersSecurityPage from "./pages/UsersSecurityPage";
@@ -25,6 +26,7 @@ const TITLES = {
   best_roi: "Best ROI Call List (Date Range)",
   campaign_opt: "Campaign Conversion Optimizer",
   whatsapp_report: "Daily Boss WhatsApp Brief & Campaign Exports",
+  cre_tracker: "CRE Activity, Call History & Accountability Audit",
   blacklist: "Phone Blacklist Manager & Fleet Resolution",
   security: "Users, Passwords & Cloud Security",
 };
@@ -353,6 +355,13 @@ export default function App() {
               istLock={meta.ist_lock}
               refreshTick={refreshTick}
               onUpdated={triggerRefresh}
+            />
+          )}
+          {activeTab === "cre_tracker" && (
+            <CRETrackerPage
+              activeCampaign={activeCampaign}
+              onSelectVehicle={setSelectedVehKey}
+              refreshTick={refreshTick}
             />
           )}
           {activeTab === "blacklist" && (

@@ -550,7 +550,7 @@ def build_bulk_whatsapp_queue(
         for sr in conn.execute(
             """
             SELECT veh_key, contact_phone FROM cre_outreach_log
-            WHERE campaign_id = ? AND outcome IN ('WhatsApp Sent', 'Booked')
+            WHERE campaign_id = ? AND outcome IN ('WhatsApp Sent', 'Booked', 'Service Done - 6080')
             """,
             (campaign_id,),
         ).fetchall():
@@ -869,30 +869,45 @@ def generate_daily_authority_report(
 
     # Today's CRE outreach & conversions (campaign-scoped when campaign_id provided)
     if campaign_id is not None:
-        today_calls = conn.execute(
-            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND campaign_id = ?",
+        today_row = conn.execute(
+            """
+            SELECT SUM(CASE WHEN outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS attempted,
+                   SUM(CASE WHEN outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS connected,
+                   SUM(CASE WHEN outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS unconnected,
+                   SUM(CASE WHEN outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS wa_sent,
+                   SUM(CASE WHEN outcome = 'Booked' THEN 1 ELSE 0 END) AS booked,
+                   SUM(CASE WHEN outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS service_done
+            FROM cre_outreach_log WHERE call_date = ? AND campaign_id = ?
+            """,
             (rdate, campaign_id),
-        ).fetchone()[0]
-        today_booked = conn.execute(
-            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND outcome = 'Booked' AND campaign_id = ?",
-            (rdate, campaign_id),
-        ).fetchone()[0]
+        ).fetchone()
         conv_row = conn.execute(
             "SELECT COUNT(*) AS cnt, COALESCE(SUM(recovered_revenue_inr), 0) AS rev FROM cre_outreach_log WHERE verified_conversion_jc_no IS NOT NULL AND campaign_id = ?",
             (campaign_id,),
         ).fetchone()
     else:
-        today_calls = conn.execute(
-            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ?",
+        today_row = conn.execute(
+            """
+            SELECT SUM(CASE WHEN outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS attempted,
+                   SUM(CASE WHEN outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS connected,
+                   SUM(CASE WHEN outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS unconnected,
+                   SUM(CASE WHEN outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS wa_sent,
+                   SUM(CASE WHEN outcome = 'Booked' THEN 1 ELSE 0 END) AS booked,
+                   SUM(CASE WHEN outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS service_done
+            FROM cre_outreach_log WHERE call_date = ?
+            """,
             (rdate,),
-        ).fetchone()[0]
-        today_booked = conn.execute(
-            "SELECT COUNT(*) FROM cre_outreach_log WHERE call_date = ? AND outcome = 'Booked'",
-            (rdate,),
-        ).fetchone()[0]
+        ).fetchone()
         conv_row = conn.execute(
             "SELECT COUNT(*) AS cnt, COALESCE(SUM(recovered_revenue_inr), 0) AS rev FROM cre_outreach_log WHERE verified_conversion_jc_no IS NOT NULL"
         ).fetchone()
+    today_attempted = (today_row["attempted"] or 0) if today_row else 0
+    today_connected = (today_row["connected"] or 0) if today_row else 0
+    today_unconnected = (today_row["unconnected"] or 0) if today_row else 0
+    today_wa_sent = (today_row["wa_sent"] or 0) if today_row else 0
+    today_booked = (today_row["booked"] or 0) if today_row else 0
+    today_service_done = (today_row["service_done"] or 0) if today_row else 0
+    today_calls = today_attempted
 
     # Priority queues summary
     p_rows = conn.execute(
@@ -955,7 +970,8 @@ def generate_daily_authority_report(
         f"- 6080 Service Billing: {_fmt_inr(mtd_service_rev)} | OTC Spares: {_fmt_inr(mtd_otc_rev)}",
         "",
         f"*2. CRE Outreach & Conversions{f' ({camp_name})' if camp_name else ''}:*",
-        f"- Calls Logged ({rdate}): {today_calls} | Bookings: {today_booked}",
+        f"- Actual Connected Calls ({rdate}): {today_connected} | Total Attempts: {today_attempted} ({today_unconnected} unreachable/wrong)",
+        f"- Booked: {today_booked} | Service Done (6080): {today_service_done} | WhatsApp Sent: {today_wa_sent}",
         f"- Closed-Loop Verified Conversions (All): {conv_row['cnt']} ({_fmt_inr(conv_row['rev'])})",
         "",
         "*3. Priority Pipeline (Revenue at Risk):*",

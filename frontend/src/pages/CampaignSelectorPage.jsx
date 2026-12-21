@@ -306,8 +306,11 @@ export default function CampaignSelectorPage({ currentUser, onSelectCampaign, on
 
                       <div className="grid grid-cols-4 gap-2 pt-2">
                         <div className="bg-slate-50 rounded-lg p-2 text-center border border-slate-100">
-                          <div className="text-[10px] text-slate-500">Calls</div>
-                          <div className="text-sm font-bold text-slate-900">{fmtNum(c.total_calls)}</div>
+                          <div className="text-[10px] text-slate-500">Actual Calls</div>
+                          <div className="text-sm font-bold text-slate-900">{fmtNum(c.actual_connected_calls ?? c.total_calls)}</div>
+                          {c.total_calls > (c.actual_connected_calls ?? c.total_calls) && (
+                            <div className="text-[9px] text-slate-400">{fmtNum(c.total_calls)} attempts</div>
+                          )}
                         </div>
                         <div className="bg-emerald-50 rounded-lg p-2 text-center border border-emerald-100">
                           <div className="text-[10px] text-emerald-700">Booked</div>

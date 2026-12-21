@@ -45,6 +45,7 @@ from backend.adaptive import (
     compute_adaptive_weights,
     enrich_with_campaign_status,
     get_cooldown_suppressed_vehicles,
+    get_cre_audit_report,
     get_due_callbacks,
     recalibrate_vehicle_on_odometer,
 )
@@ -223,9 +224,13 @@ def list_campaigns() -> dict[str, Any]:
             cid = c["id"]
             st = conn.execute(
                 """
-                SELECT COUNT(*) AS total_calls,
-                       COUNT(DISTINCT COALESCE(contact_phone, veh_key)) AS unique_contacts_called,
+                SELECT SUM(CASE WHEN outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS total_calls,
+                       SUM(CASE WHEN outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS actual_connected_calls,
+                       SUM(CASE WHEN outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS unconnected_calls,
+                       SUM(CASE WHEN outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS whatsapp_sent,
+                       COUNT(DISTINCT CASE WHEN outcome != 'WhatsApp Sent' THEN COALESCE(contact_phone, veh_key) END) AS unique_contacts_called,
                        SUM(CASE WHEN outcome = 'Booked' THEN 1 ELSE 0 END) AS booked_count,
+                       SUM(CASE WHEN outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS service_done_6080,
                        SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
                        COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
                 FROM cre_outreach_log
@@ -234,8 +239,12 @@ def list_campaigns() -> dict[str, Any]:
                 (cid,),
             ).fetchone()
             c["total_calls"] = st["total_calls"] or 0
+            c["actual_connected_calls"] = st["actual_connected_calls"] or 0
+            c["unconnected_calls"] = st["unconnected_calls"] or 0
+            c["whatsapp_sent"] = st["whatsapp_sent"] or 0
             c["unique_contacts_called"] = st["unique_contacts_called"] or 0
             c["booked_count"] = st["booked_count"] or 0
+            c["service_done_6080"] = st["service_done_6080"] or 0
             c["verified_conversions"] = st["verified_conversions"] or 0
             c["recovered_revenue_inr"] = round(st["recovered_revenue_inr"] or 0.0, 2)
             c["callbacks_due"] = len(get_due_callbacks(conn, today, campaign_id=cid, limit=100))
@@ -684,28 +693,51 @@ def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
             """
         ).fetchone()
 
+        camp_daily_cap = 20
         if campaign_id is not None:
+            crow_cap = conn.execute("SELECT daily_cap FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+            if crow_cap and crow_cap["daily_cap"]:
+                camp_daily_cap = int(crow_cap["daily_cap"])
             outreach_row = conn.execute(
                 """
-                SELECT COUNT(*) AS total_calls,
+                SELECT SUM(CASE WHEN outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS total_calls,
+                       SUM(CASE WHEN outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS actual_connected_calls,
+                       SUM(CASE WHEN outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS unconnected_calls,
+                       SUM(CASE WHEN outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS whatsapp_sent,
                        SUM(CASE WHEN outcome='Booked' THEN 1 ELSE 0 END) AS total_booked,
+                       SUM(CASE WHEN outcome='Service Done - 6080' THEN 1 ELSE 0 END) AS service_done_6080,
+                       SUM(CASE WHEN call_date = ? AND outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS today_attempted,
+                       SUM(CASE WHEN call_date = ? AND outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS today_connected,
+                       SUM(CASE WHEN call_date = ? AND outcome = 'Booked' THEN 1 ELSE 0 END) AS today_booked,
+                       SUM(CASE WHEN call_date = ? AND outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS today_service_done_6080,
                        SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
                        COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
                 FROM cre_outreach_log
                 WHERE campaign_id = ?
                 """,
-                (campaign_id,),
+                (today, today, today, today, campaign_id),
             ).fetchone()
         else:
             outreach_row = conn.execute(
                 """
-                SELECT COUNT(*) AS total_calls,
+                SELECT SUM(CASE WHEN outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS total_calls,
+                       SUM(CASE WHEN outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS actual_connected_calls,
+                       SUM(CASE WHEN outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS unconnected_calls,
+                       SUM(CASE WHEN outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS whatsapp_sent,
                        SUM(CASE WHEN outcome='Booked' THEN 1 ELSE 0 END) AS total_booked,
+                       SUM(CASE WHEN outcome='Service Done - 6080' THEN 1 ELSE 0 END) AS service_done_6080,
+                       SUM(CASE WHEN call_date = ? AND outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS today_attempted,
+                       SUM(CASE WHEN call_date = ? AND outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS today_connected,
+                       SUM(CASE WHEN call_date = ? AND outcome = 'Booked' THEN 1 ELSE 0 END) AS today_booked,
+                       SUM(CASE WHEN call_date = ? AND outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS today_service_done_6080,
                        SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
                        COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
                 FROM cre_outreach_log
-                """
+                """,
+                (today, today, today, today),
             ).fetchone()
+        outreach_dict = {k: (v or 0) for k, v in (dict(outreach_row) if outreach_row else {}).items()}
+        outreach_dict["daily_target"] = camp_daily_cap
 
         bl_pending = conn.execute("SELECT COUNT(*) FROM phone_blacklist WHERE status='suggested'").fetchone()[0]
         bl_active = conn.execute("SELECT COUNT(*) FROM phone_blacklist WHERE status='active'").fetchone()[0]
@@ -751,7 +783,7 @@ def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
         "kpis": dict(counts) if counts else {},
         "revenue": dict(rev_row) if rev_row else {},
         "item_report": dict(item_row) if item_row else {},
-        "outreach": dict(outreach_row) if outreach_row else {},
+        "outreach": outreach_dict,
         "blacklist": {"active": bl_active, "suggested_pending": bl_pending},
         "due_callbacks": due_callbacks,
         "adaptive": adaptive,
@@ -796,11 +828,11 @@ def list_queue(
                 "(last_disposition IS NULL OR last_disposition != 'Vehicle Sold')"
             )
             where.append(
-                "veh_key NOT IN (SELECT veh_key FROM cre_outreach_log WHERE campaign_id = ? AND outcome = 'Booked')"
+                "veh_key NOT IN (SELECT veh_key FROM cre_outreach_log WHERE campaign_id = ? AND outcome IN ('Booked', 'Service Done - 6080'))"
             )
             params.append(campaign_id)
         else:
-            where.append("(last_disposition IS NULL OR last_disposition NOT IN ('Booked', 'Vehicle Sold'))")
+            where.append("(last_disposition IS NULL OR last_disposition NOT IN ('Booked', 'Service Done - 6080', 'Vehicle Sold'))")
     if search.strip():
         like = f"%{search.strip()}%"
         where.append("(chassis_no LIKE ? OR reg_no LIKE ? OR customer_name LIKE ? OR owner_phone LIKE ? OR driver_phone LIKE ?)")
@@ -1137,6 +1169,70 @@ def log_disposition(payload: DispositionPayload) -> dict[str, Any]:
                 sync_blacklist_to_cloud(conn, bad_ph)
         sync_disposition_to_cloud(conn, int(cur.lastrowid))
     return {"status": "saved", "id": cur.lastrowid, "campaign_id": camp_id, "contact_phone": c_phone, "recalibrated": recal}
+
+
+@protected_router.get("/api/cre-audit")
+def cre_audit_endpoint(
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    cre_name: str | None = Query(None),
+    campaign_id: int | None = Query(None),
+    call_type: str = Query("ALL"),
+    outcome: str = Query("ALL"),
+    search: str = Query(""),
+    limit: int = Query(300, ge=1, le=1000),
+) -> dict[str, Any]:
+    with db_session(DB_PATH) as conn:
+        return get_cre_audit_report(
+            conn,
+            start_date=start_date,
+            end_date=end_date,
+            cre_name=cre_name,
+            campaign_id=campaign_id,
+            call_type=call_type,
+            outcome=outcome,
+            search=search,
+            limit=limit,
+        )
+
+
+@protected_router.get("/api/cre-audit/export")
+def cre_audit_export_csv(
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    cre_name: str | None = Query(None),
+    campaign_id: int | None = Query(None),
+    call_type: str = Query("ALL"),
+    outcome: str = Query("ALL"),
+    search: str = Query(""),
+) -> Response:
+    with db_session(DB_PATH) as conn:
+        data = get_cre_audit_report(
+            conn,
+            start_date=start_date,
+            end_date=end_date,
+            cre_name=cre_name,
+            campaign_id=campaign_id,
+            call_type=call_type,
+            outcome=outcome,
+            search=search,
+            limit=5000,
+        )
+    buf = io.StringIO()
+    cols = [
+        "call_date", "logged_at_ist", "cre_name", "call_type", "outcome",
+        "reg_no", "chassis_no", "customer_name", "contact_phone", "bucket",
+        "callback_date", "notes", "gap_sec_from_prev", "is_rapid_burst", "campaign_name",
+    ]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    w.writerows(data["items"])
+    fname = f"cre_audit_{data['start_date']}_to_{data['end_date']}.csv"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @protected_router.get("/api/dispositions")

@@ -5,6 +5,7 @@ import { BucketBadge, CallStatusBadge, PMStatusBadge } from "./Badges";
 
 const OUTCOMES = [
   "Booked",
+  "Service Done - 6080",
   "Callback Scheduled",
   "Servicing Elsewhere — 6081 Contai",
   "Servicing Elsewhere — 6100 Barasat",

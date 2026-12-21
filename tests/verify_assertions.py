@@ -528,6 +528,68 @@ def run_all_assertions() -> None:
         assert r_vd_auto.json().get("recommended_lang_reason")
         print(f"[PASS] 9p. Auto language selection OK (mix={auto_data['lang_breakdown']})")
 
+        # 9q. CRE Activity & Audit Tracker (Actual vs Attempted separation + Service Done - 6080)
+        from backend.whatsapp import get_ist_today
+        today_str = get_ist_today()
+        r_tc = client.post("/api/campaigns", json={
+            "name": "VERIFY_AUDIT_CAMP",
+            "start_date": today_str,
+            "end_date": today_str,
+            "daily_cap": 20,
+            "focus": "balanced",
+        })
+        assert r_tc.status_code == 200
+        tc_id = r_tc.json()["campaign"]["id"]
+        with db_session(DB_PATH) as conn:
+            sample_two = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT veh_key, owner_phone, last_call_date, last_disposition, last_callback_date FROM vehicles_master WHERE is_vecv_oem=0 AND is_b2b_quarantined=0 AND owner_phone IS NOT NULL LIMIT 3"
+                ).fetchall()
+            ]
+        v_nr, v_sd, v_wa = sample_two[0], sample_two[1], sample_two[2]
+
+        id_nr = client.post("/api/dispositions", json={
+            "veh_key": v_nr["veh_key"], "cre_name": "Sefali", "campaign_id": tc_id,
+            "outcome": "Not Reachable", "call_date": today_str, "notes": "Switched off",
+        }).json()["id"]
+        id_sd = client.post("/api/dispositions", json={
+            "veh_key": v_sd["veh_key"], "cre_name": "Sefali", "campaign_id": tc_id,
+            "outcome": "Service Done - 6080", "call_date": today_str, "notes": "Completed full PM at 6080",
+        }).json()["id"]
+        wa_ids = client.post("/api/whatsapp/bulk-log", json={
+            "items": [{"veh_key": v_wa["veh_key"], "phone_e164": v_wa["owner_phone"], "bucket": "P3", "template_code": "T1", "lang": "bn"}],
+            "campaign_id": tc_id, "lang": "bn", "cre_name": "Sefali",
+        }).json()["ids"]
+
+        r_aud = client.get(f"/api/cre-audit?campaign_id={tc_id}&start_date={today_str}&end_date={today_str}")
+        assert r_aud.status_code == 200, f"CRE audit failed: {r_aud.text}"
+        aud_sum = r_aud.json()["summary"]
+        assert aud_sum["attempted_calls"] == 2, f"Expected 2 attempted calls (excl. WA), got {aud_sum['attempted_calls']}"
+        assert aud_sum["connected_calls"] == 1, f"Expected 1 actual connected call (excl. Not Reachable & WA), got {aud_sum['connected_calls']}"
+        assert aud_sum["unconnected_calls"] == 1, f"Expected 1 unconnected attempt, got {aud_sum['unconnected_calls']}"
+        assert aud_sum["service_done_6080"] == 1, f"Expected 1 Service Done - 6080, got {aud_sum['service_done_6080']}"
+        assert aud_sum["whatsapp_sent"] == 1, f"Expected 1 WhatsApp Sent, got {aud_sum['whatsapp_sent']}"
+
+        r_aud_csv = client.get(f"/api/cre-audit/export?campaign_id={tc_id}&start_date={today_str}&end_date={today_str}")
+        assert r_aud_csv.status_code == 200 and "Service Done - 6080" in r_aud_csv.text
+
+        # Verify Service Done - 6080 suppresses that vehicle in campaign optimizer
+        r_opt_sd = client.get(f"/api/call-lists/campaign-optimizer?campaign_id={tc_id}&start_date={today_str}&end_date={today_str}&daily_cap=200")
+        assert all(it["veh_key"] != v_sd["veh_key"] for it in r_opt_sd.json()["items"]), "Service Done - 6080 was not suppressed!"
+
+        # Cleanup temp audit logs & campaign
+        with db_session(DB_PATH) as conn:
+            for did in [id_nr, id_sd, *wa_ids]:
+                conn.execute("DELETE FROM cre_outreach_log WHERE id = ?", (did,))
+            for orig_v in (v_nr, v_sd, v_wa):
+                conn.execute(
+                    "UPDATE vehicles_master SET last_call_date=?, last_disposition=?, last_callback_date=? WHERE veh_key=?",
+                    (orig_v["last_call_date"], orig_v["last_disposition"], orig_v["last_callback_date"], orig_v["veh_key"]),
+                )
+        client.delete(f"/api/campaigns/{tc_id}")
+        print("[PASS] 9q. CRE Activity & Audit (Actual vs Attempted + Service Done - 6080 + CSV) OK")
+
         r_spa = client.get("/")
         assert r_spa.status_code == 200 and "Deshpriya Engineering (6080)" in r_spa.text
         print("[PASS] 9i. React SPA production bundle served at GET /")

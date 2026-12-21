@@ -7,6 +7,7 @@ import {
   TrendingUp,
   Target,
   MessageSquareText,
+  ClipboardCheck,
   ShieldBan,
   Upload,
   ShieldCheck,
@@ -21,6 +22,7 @@ const NAV_ITEMS = [
   { id: "best_roi", label: "Best ROI Call List", icon: TrendingUp },
   { id: "campaign_opt", label: "Campaign Optimizer", icon: Target },
   { id: "whatsapp_report", label: "Bulk WhatsApp & Offers", icon: MessageSquareText },
+  { id: "cre_tracker", label: "CRE Activity & Audit", icon: ClipboardCheck },
   { id: "blacklist", label: "Blacklist & Fleets", icon: ShieldBan },
   { id: "security", label: "Users & Security", icon: ShieldCheck },
 ];

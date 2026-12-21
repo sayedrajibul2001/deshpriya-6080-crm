@@ -71,12 +71,21 @@ export default function Dashboard({ onNavigate, onSelectVehicle, refreshTick, ac
 
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Closed-Loop CRE Conversions</span>
+            <span>Actual Connected Calls Today</span>
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
           </div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{fmtNum(out.verified_conversions)}</div>
-          <div className="text-xs text-slate-500 mt-1">
-            {fmtNum(out.total_calls)} calls • {fmtNum(out.total_booked)} booked • {fmtINR(out.recovered_revenue_inr)}
+          <div className="text-2xl font-bold text-slate-900 mt-1">
+            {fmtNum(out.today_connected)}{" "}
+            <span className="text-xs font-medium text-slate-400">/ {fmtNum(out.daily_target || 20)} target</span>
+          </div>
+          <div className="w-full bg-slate-100 rounded-full h-1.5 mt-1.5 overflow-hidden">
+            <div
+              className="bg-emerald-600 h-1.5 rounded-full transition-all"
+              style={{ width: `${Math.min(100, Math.round(100 * (out.today_connected || 0) / Math.max(1, out.daily_target || 20)))}%` }}
+            />
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            {fmtNum(out.today_attempted)} attempted • {fmtNum(out.total_booked)} booked • {fmtNum(out.service_done_6080)} done (6080)
           </div>
         </div>
       </div>
@@ -231,8 +240,14 @@ export default function Dashboard({ onNavigate, onSelectVehicle, refreshTick, ac
       {/* Ingestion & Recent Outreach Tables */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 font-semibold text-sm text-slate-800">
-            Recent CRE Dispositions & Conversions
+          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+            <span className="font-semibold text-sm text-slate-800">Recent CRE Dispositions & Conversions</span>
+            <button
+              onClick={() => onNavigate("cre_tracker")}
+              className="text-xs font-semibold text-indigo-600 hover:underline flex items-center gap-1"
+            >
+              Open CRE Audit & History <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
           {data?.recent_outreach?.length ? (
             <div className="divide-y divide-slate-100">

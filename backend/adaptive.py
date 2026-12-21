@@ -14,7 +14,34 @@ from backend.schedules import (
     get_major_interval_km,
     get_pm_interval_km,
 )
-from backend.whatsapp import get_ist_today
+from backend.whatsapp import get_ist_now, get_ist_today
+
+WHATSAPP_OUTCOMES = {"WhatsApp Sent"}
+UNCONNECTED_CALL_OUTCOMES = {"Not Reachable", "Wrong Number"}
+POSITIVE_OUTCOMES = {"Booked", "Service Done - 6080"}
+
+
+def classify_outreach_outcome(outcome: str | None) -> str:
+    """Classify outreach log row into 'whatsapp', 'attempted_only', or 'connected' (actual talked call)."""
+    out = (outcome or "").strip()
+    if out in WHATSAPP_OUTCOMES:
+        return "whatsapp"
+    if out in UNCONNECTED_CALL_OUTCOMES:
+        return "attempted_only"
+    return "connected"
+
+
+def _utc_str_to_ist_dt(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    s = ts.strip().replace("T", " ")[:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt_utc = datetime.strptime(s, fmt)
+            return dt_utc + timedelta(hours=5, minutes=30)
+        except ValueError:
+            continue
+    return None
 
 
 def _parse_dt(s: str | None) -> datetime | None:
@@ -71,7 +98,8 @@ def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None =
 
     for r in rows:
         out = r["outcome"] or ""
-        if out == "WhatsApp Sent":
+        ctype = classify_outreach_outcome(out)
+        if ctype == "whatsapp":
             continue
         b = r["bucket"] or "P3"
         if b not in b_stats:
@@ -79,8 +107,9 @@ def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None =
         st = b_stats[b]
         st["calls"] += 1
         is_booked = out == "Booked"
+        is_service_done = out == "Service Done - 6080"
         is_verified = bool(r["verified_conversion_jc_no"])
-        is_reached = out not in ("Not Reachable", "Wrong Number")
+        is_reached = ctype == "connected"
         if is_reached:
             st["reached"] += 1
         if is_booked:
@@ -88,7 +117,7 @@ def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None =
         if is_verified:
             st["verified"] += 1
             st["revenue"] += float(r["recovered_revenue_inr"] or 0.0)
-        if is_booked or is_verified:
+        if is_booked or is_service_done or is_verified:
             st["successes"] += 1
 
         if out.startswith("Servicing Elsewhere"):
@@ -97,10 +126,24 @@ def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None =
 
         cre = r["cre_name"] or "Unknown"
         if cre not in cre_stats:
-            cre_stats[cre] = {"cre_name": cre, "calls": 0, "booked": 0, "verified": 0, "revenue": 0.0}
+            cre_stats[cre] = {
+                "cre_name": cre,
+                "calls": 0,
+                "attempted": 0,
+                "connected": 0,
+                "booked": 0,
+                "service_done_6080": 0,
+                "verified": 0,
+                "revenue": 0.0,
+            }
         cre_stats[cre]["calls"] += 1
+        cre_stats[cre]["attempted"] += 1
+        if is_reached:
+            cre_stats[cre]["connected"] += 1
         if is_booked:
             cre_stats[cre]["booked"] += 1
+        if is_service_done:
+            cre_stats[cre]["service_done_6080"] += 1
         if is_verified:
             cre_stats[cre]["verified"] += 1
             cre_stats[cre]["revenue"] += float(r["recovered_revenue_inr"] or 0.0)
@@ -228,6 +271,8 @@ def get_cooldown_suppressed_vehicles(
 
         if out == "Booked" and age <= 30:
             suppressed[vk] = f"Already Booked ({cdate})"
+        elif out == "Service Done - 6080" and age <= 60:
+            suppressed[vk] = f"Service Done at 6080 ({cdate})"
         elif out == "Callback Scheduled" and latest.get("callback_date") and latest["callback_date"] > ref_dt:
             suppressed[vk] = f"Scheduled for {latest['callback_date']}"
         elif out.startswith("Servicing Elsewhere") and age <= 45:
@@ -491,4 +536,321 @@ def recalibrate_vehicle_on_odometer(
         "predicted_next_pm_dt": predicted_next_pm_dt,
         "next_fs_stage": next_fs_stage,
         "predicted_next_fs_dt": predicted_next_fs_dt,
+    }
+
+
+def get_cre_audit_report(
+    conn: sqlite3.Connection,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    cre_name: str | None = None,
+    campaign_id: int | None = None,
+    call_type: str = "ALL",
+    outcome: str = "ALL",
+    search: str = "",
+    limit: int = 300,
+) -> dict[str, Any]:
+    """Build management-grade CRE accountability, Actual vs Attempted progress, anti-laziness flags & audit log."""
+    now_ist = get_ist_now()
+    today_ist = now_ist.strftime("%Y-%m-%d")
+    ist_hour = now_ist.hour
+
+    all_time = (start_date or "").upper() == "ALL" or (end_date or "").upper() == "ALL"
+    if all_time:
+        s_dt, e_dt = None, None
+    else:
+        s_dt = (start_date or "").strip() or today_ist
+        e_dt = (end_date or "").strip() or today_ist
+        if e_dt < s_dt:
+            e_dt = s_dt
+
+    # Daily target from active campaign (default 20 connected calls/day per CRE)
+    daily_cap = 20
+    if campaign_id is not None:
+        crow = conn.execute("SELECT daily_cap FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if crow and crow["daily_cap"]:
+            daily_cap = int(crow["daily_cap"])
+    else:
+        crow = conn.execute("SELECT daily_cap FROM campaigns WHERE status='active' ORDER BY id DESC LIMIT 1").fetchone()
+        if crow and crow["daily_cap"]:
+            daily_cap = int(crow["daily_cap"])
+
+    is_single_today = bool(s_dt and e_dt and s_dt == today_ist and e_dt == today_ist)
+    if s_dt and e_dt:
+        days_in_range = max(1, min(31, ((_parse_dt(e_dt) - _parse_dt(s_dt)).days + 1) if (_parse_dt(s_dt) and _parse_dt(e_dt)) else 1))
+    else:
+        days_in_range = 1
+    period_target_per_cre = daily_cap * days_in_range
+
+    where = ["1=1"]
+    params: list[Any] = []
+    if s_dt:
+        where.append("o.call_date >= ?")
+        params.append(s_dt)
+    if e_dt:
+        where.append("o.call_date <= ?")
+        params.append(e_dt)
+    if campaign_id is not None:
+        where.append("o.campaign_id = ?")
+        params.append(campaign_id)
+
+    raw_rows = [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT o.*, v.reg_no, v.customer_name, v.model, v.owner_phone, v.driver_phone,
+                   c.name AS campaign_name
+            FROM cre_outreach_log o
+            LEFT JOIN vehicles_master v ON o.veh_key = v.veh_key
+            LEFT JOIN campaigns c ON o.campaign_id = c.id
+            WHERE {' AND '.join(where)}
+            ORDER BY o.call_date ASC, o.created_at ASC, o.id ASC
+            """,
+            params,
+        ).fetchall()
+    ]
+
+    # Overdue callbacks per CRE across latest status per vehicle (within campaign scope if provided)
+    cb_params: list[Any] = []
+    cb_where = "WHERE campaign_id = ?" if campaign_id is not None else ""
+    if campaign_id is not None:
+        cb_params.append(campaign_id)
+    latest_veh_map: dict[str, dict[str, Any]] = {}
+    for cr in conn.execute(
+        f"SELECT veh_key, cre_name, outcome, callback_date FROM cre_outreach_log {cb_where} ORDER BY call_date DESC, id DESC",
+        cb_params,
+    ).fetchall():
+        vk = cr["veh_key"]
+        if vk not in latest_veh_map:
+            latest_veh_map[vk] = dict(cr)
+
+    overdue_cb_by_cre: dict[str, int] = defaultdict(int)
+    for vk, info in latest_veh_map.items():
+        if info["outcome"] == "Callback Scheduled" and info.get("callback_date") and info["callback_date"] < today_ist:
+            overdue_cb_by_cre[(info["cre_name"] or "Unknown").strip()] += 1
+
+    # Seed scorecard with active CRE users so zero-call CREs are visible immediately
+    scorecards: dict[str, dict[str, Any]] = {}
+
+    def _ensure_cre(label: str) -> dict[str, Any]:
+        clean = (label or "Unknown").strip()
+        key = clean.lower()
+        if key not in scorecards:
+            scorecards[key] = {
+                "cre_name": clean,
+                "attempted_calls": 0,
+                "connected_calls": 0,
+                "unconnected_calls": 0,
+                "not_reachable_count": 0,
+                "wrong_number_count": 0,
+                "whatsapp_sent": 0,
+                "booked": 0,
+                "service_done_6080": 0,
+                "callbacks_scheduled": 0,
+                "servicing_elsewhere": 0,
+                "vehicle_sold": 0,
+                "verified_conversions": 0,
+                "recovered_revenue_inr": 0.0,
+                "missing_notes_connected": 0,
+                "rapid_burst_count": 0,
+                "longest_idle_gap_min": 0,
+                "first_call_ist": None,
+                "last_call_ist": None,
+                "overdue_callbacks": overdue_cb_by_cre.get(clean, 0),
+                "_first_dt": None,
+                "_last_dt": None,
+            }
+        return scorecards[key]
+
+    for ur in conn.execute("SELECT display_name FROM users WHERE role = 'cre' AND is_active = 1").fetchall():
+        _ensure_cre(ur["display_name"])
+
+    # Hourly rhythm buckets (09:00 .. 20:00 IST)
+    hourly_map: dict[int, dict[str, Any]] = {
+        h: {
+            "hour": h,
+            "label": f"{h if h <= 12 else h - 12}{'AM' if h < 12 else 'PM'}",
+            "connected": 0,
+            "attempted_only": 0,
+            "whatsapp": 0,
+        }
+        for h in range(9, 21)
+    }
+
+    last_phone_dt_by_cre_day: dict[tuple[str, str], datetime] = {}
+    annotated_logs: list[dict[str, Any]] = []
+
+    for r in raw_rows:
+        out = (r.get("outcome") or "").strip()
+        ctype = classify_outreach_outcome(out)
+        ist_dt = _utc_str_to_ist_dt(r.get("created_at"))
+        c_label = (r.get("cre_name") or "Unknown").strip()
+        c_key = c_label.lower()
+        c_date = r.get("call_date") or today_ist
+
+        r["call_type"] = ctype
+        r["logged_at_ist"] = ist_dt.strftime("%d %b • %I:%M %p") if ist_dt else c_date
+        r["ist_hour"] = ist_dt.hour if ist_dt else None
+        r["gap_sec_from_prev"] = None
+        r["is_rapid_burst"] = False
+
+        sc = _ensure_cre(c_label)
+        if overdue_cb_by_cre.get(c_label, 0) > sc["overdue_callbacks"]:
+            sc["overdue_callbacks"] = overdue_cb_by_cre[c_label]
+
+        if not cre_name or cre_name.upper() == "ALL" or c_key == cre_name.strip().lower():
+            if ist_dt:
+                hh = max(9, min(20, ist_dt.hour))
+                hourly_map[hh][ctype] += 1
+
+        if ctype == "whatsapp":
+            sc["whatsapp_sent"] += 1
+        else:
+            sc["attempted_calls"] += 1
+            if ist_dt:
+                if sc["_first_dt"] is None or ist_dt < sc["_first_dt"]:
+                    sc["_first_dt"] = ist_dt
+                    sc["first_call_ist"] = ist_dt.strftime("%I:%M %p")
+                if sc["_last_dt"] is None or ist_dt > sc["_last_dt"]:
+                    sc["_last_dt"] = ist_dt
+                    sc["last_call_ist"] = ist_dt.strftime("%I:%M %p")
+
+                prev_dt = last_phone_dt_by_cre_day.get((c_key, c_date))
+                if prev_dt is not None:
+                    gap_sec = int((ist_dt - prev_dt).total_seconds())
+                    if gap_sec >= 0:
+                        r["gap_sec_from_prev"] = gap_sec
+                        if gap_sec < 20:
+                            r["is_rapid_burst"] = True
+                            sc["rapid_burst_count"] += 1
+                        gap_min = round(gap_sec / 60)
+                        if gap_min > sc["longest_idle_gap_min"]:
+                            sc["longest_idle_gap_min"] = gap_min
+                last_phone_dt_by_cre_day[(c_key, c_date)] = ist_dt
+
+            if ctype == "attempted_only":
+                sc["unconnected_calls"] += 1
+                if out == "Not Reachable":
+                    sc["not_reachable_count"] += 1
+                elif out == "Wrong Number":
+                    sc["wrong_number_count"] += 1
+            else:
+                sc["connected_calls"] += 1
+                if len((r.get("notes") or "").strip()) < 4:
+                    sc["missing_notes_connected"] += 1
+
+            if out == "Booked":
+                sc["booked"] += 1
+            elif out == "Service Done - 6080":
+                sc["service_done_6080"] += 1
+            elif out == "Callback Scheduled":
+                sc["callbacks_scheduled"] += 1
+            elif out.startswith("Servicing Elsewhere"):
+                sc["servicing_elsewhere"] += 1
+            elif out == "Vehicle Sold":
+                sc["vehicle_sold"] += 1
+
+            if r.get("verified_conversion_jc_no"):
+                sc["verified_conversions"] += 1
+                sc["recovered_revenue_inr"] += float(r.get("recovered_revenue_inr") or 0.0)
+
+        annotated_logs.append(r)
+
+    cre_list: list[dict[str, Any]] = []
+    for sc in scorecards.values():
+        att = sc["attempted_calls"]
+        conn_c = sc["connected_calls"]
+        unc = sc["unconnected_calls"]
+        pos = sc["booked"] + sc["service_done_6080"]
+
+        sc["connect_rate_pct"] = round(100.0 * conn_c / att, 1) if att > 0 else 0.0
+        sc["conversion_rate_pct"] = round(100.0 * pos / conn_c, 1) if conn_c > 0 else 0.0
+        sc["missing_notes_pct"] = round(100.0 * sc["missing_notes_connected"] / conn_c, 1) if conn_c > 0 else 0.0
+        sc["daily_target"] = period_target_per_cre
+        sc["target_pct"] = round(100.0 * conn_c / max(1, period_target_per_cre), 1)
+        sc["recovered_revenue_inr"] = round(sc["recovered_revenue_inr"], 2)
+
+        flags: list[str] = []
+        severity = 0
+        if sc["rapid_burst_count"] >= 3:
+            flags.append(f"Rapid-click logging ({sc['rapid_burst_count']}x <20s)")
+            severity = max(severity, 2)
+        if att >= 5 and (unc / att) > 0.60:
+            flags.append(f"High unreachable ({round(100 * unc / att)}%)")
+            severity = max(severity, 1)
+        if sc["longest_idle_gap_min"] >= 90:
+            flags.append(f"Long idle gap ({sc['longest_idle_gap_min']}m)")
+            severity = max(severity, 1)
+        if conn_c >= 4 and sc["missing_notes_pct"] > 50:
+            flags.append(f"Missing remarks ({round(sc['missing_notes_pct'])}%)")
+            severity = max(severity, 1)
+        if sc["overdue_callbacks"] > 0:
+            flags.append(f"{sc['overdue_callbacks']} overdue callback(s)")
+            severity = max(severity, 1)
+        if is_single_today and ist_hour >= 12 and conn_c == 0:
+            flags.append("Zero actual calls today")
+            severity = max(severity, 2)
+        elif is_single_today and ist_hour >= 16 and sc["target_pct"] < 50:
+            flags.append(f"Below 50% target ({round(sc['target_pct'])}%)")
+            severity = max(severity, 2)
+
+        sc["flags"] = flags
+        sc["status"] = "red_flag" if severity == 2 else ("watch" if severity == 1 else "on_track")
+        sc.pop("_first_dt", None)
+        sc.pop("_last_dt", None)
+        cre_list.append(sc)
+
+    cre_list.sort(key=lambda x: (x["connected_calls"], x["booked"] + x["service_done_6080"], x["attempted_calls"]), reverse=True)
+
+    s_q = (search or "").strip().lower()
+    filtered_logs: list[dict[str, Any]] = []
+    for r in reversed(annotated_logs):
+        if cre_name and cre_name.upper() != "ALL" and (r.get("cre_name") or "").strip().lower() != cre_name.strip().lower():
+            continue
+        if call_type and call_type.upper() != "ALL" and r["call_type"] != call_type:
+            continue
+        if outcome and outcome.upper() != "ALL" and (r.get("outcome") or "") != outcome:
+            continue
+        if s_q:
+            hay = " ".join(str(r.get(k) or "") for k in ("reg_no", "chassis_no", "customer_name", "contact_phone", "notes", "cre_name", "outcome")).lower()
+            if s_q not in hay:
+                continue
+        filtered_logs.append(r)
+
+    sum_cres = [c for c in cre_list if not cre_name or cre_name.upper() == "ALL" or c["cre_name"].lower() == cre_name.strip().lower()]
+    t_att = sum(c["attempted_calls"] for c in sum_cres)
+    t_conn = sum(c["connected_calls"] for c in sum_cres)
+    t_unc = sum(c["unconnected_calls"] for c in sum_cres)
+    t_wa = sum(c["whatsapp_sent"] for c in sum_cres)
+    t_bk = sum(c["booked"] for c in sum_cres)
+    t_sd = sum(c["service_done_6080"] for c in sum_cres)
+    t_cb = sum(c["callbacks_scheduled"] for c in sum_cres)
+    t_target = sum(c["daily_target"] for c in sum_cres) or period_target_per_cre
+
+    return {
+        "start_date": s_dt or "ALL",
+        "end_date": e_dt or "ALL",
+        "today_ist": today_ist,
+        "campaign_id": campaign_id,
+        "daily_cap_per_cre": daily_cap,
+        "days_in_range": days_in_range,
+        "summary": {
+            "attempted_calls": t_att,
+            "connected_calls": t_conn,
+            "unconnected_calls": t_unc,
+            "whatsapp_sent": t_wa,
+            "booked": t_bk,
+            "service_done_6080": t_sd,
+            "callbacks_scheduled": t_cb,
+            "connect_rate_pct": round(100.0 * t_conn / t_att, 1) if t_att > 0 else 0.0,
+            "conversion_rate_pct": round(100.0 * (t_bk + t_sd) / t_conn, 1) if t_conn > 0 else 0.0,
+            "daily_target": t_target,
+            "target_pct": round(100.0 * t_conn / max(1, t_target), 1),
+            "active_cres": len([c for c in cre_list if c["attempted_calls"] > 0]),
+            "red_flag_cres": len([c for c in cre_list if c["status"] == "red_flag"]),
+            "total_logs_matching": len(filtered_logs),
+        },
+        "cre_scorecards": cre_list,
+        "hourly": [hourly_map[h] for h in range(9, 21)],
+        "items": filtered_logs[:limit],
     }
