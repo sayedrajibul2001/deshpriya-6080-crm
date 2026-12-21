@@ -3,6 +3,7 @@ import { Search, RefreshCw, Repeat } from "lucide-react";
 import { api } from "./api";
 import Sidebar from "./components/Sidebar";
 import LiveClock from "./components/LiveClock";
+import CREProgressIsland from "./components/CREProgressIsland";
 import VehicleDrawer from "./components/VehicleDrawer";
 import UploadModal from "./components/UploadModal";
 import Dashboard from "./pages/Dashboard";
@@ -65,7 +66,7 @@ export default function App() {
   const [showUpload, setShowUpload] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const [meta, setMeta] = useState({ ist_lock: null, blacklist: {}, cres: [] });
+  const [meta, setMeta] = useState({ ist_lock: null, blacklist: {}, cres: [], outreach: {}, my_today: null });
   const [globalQ, setGlobalQ] = useState("");
   const [searchResults, setSearchResults] = useState([]);
   const [toast, setToast] = useState("");
@@ -116,7 +117,13 @@ export default function App() {
   useEffect(() => {
     if (!currentUser || !activeCampaign) return;
     api.dashboard(activeCampaign.id).then((d) => {
-      setMeta({ ist_lock: d.ist_lock, blacklist: d.blacklist || {}, cres: d.cres || [] });
+      setMeta({
+        ist_lock: d.ist_lock,
+        blacklist: d.blacklist || {},
+        cres: d.cres || [],
+        outreach: d.outreach || {},
+        my_today: d.my_today || null,
+      });
     });
   }, [currentUser, activeCampaign?.id, refreshTick]);
 
@@ -297,7 +304,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 p-6 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 p-6 pb-24 max-w-[1600px] w-full mx-auto">
           {activeTab === "dashboard" && (
             <Dashboard
               activeCampaign={activeCampaign}
@@ -388,6 +395,33 @@ export default function App() {
       {showUpload && (
         <UploadModal onClose={() => setShowUpload(false)} onComplete={triggerRefresh} />
       )}
+
+      <CREProgressIsland
+        progress={
+          currentUser?.role === "cre" && meta.my_today
+            ? {
+                label: `${meta.my_today.cre_name} Today`,
+                connected: meta.my_today.connected,
+                attempted: meta.my_today.attempted,
+                unconnected: meta.my_today.unconnected,
+                booked: meta.my_today.booked,
+                service_done_6080: meta.my_today.service_done_6080,
+                whatsapp_sent: meta.my_today.whatsapp_sent,
+                daily_target: meta.my_today.daily_target,
+              }
+            : {
+                label: "Team Today",
+                connected: meta.outreach?.today_connected || 0,
+                attempted: meta.outreach?.today_attempted || 0,
+                unconnected: meta.outreach?.today_unconnected || 0,
+                booked: meta.outreach?.today_booked || 0,
+                service_done_6080: meta.outreach?.today_service_done_6080 || 0,
+                whatsapp_sent: meta.outreach?.today_whatsapp || 0,
+                daily_target: meta.outreach?.daily_target || 20,
+              }
+        }
+        onOpenAudit={() => setActiveTab("cre_tracker")}
+      />
     </div>
   );
 }

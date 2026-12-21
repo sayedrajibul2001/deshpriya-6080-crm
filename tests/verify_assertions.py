@@ -554,22 +554,30 @@ def run_all_assertions() -> None:
             "outcome": "Not Reachable", "call_date": today_str, "notes": "Switched off",
         }).json()["id"]
         id_sd = client.post("/api/dispositions", json={
-            "veh_key": v_sd["veh_key"], "cre_name": "Sefali", "campaign_id": tc_id,
+            "veh_key": v_sd["veh_key"], "cre_name": "Sefali (CRE)", "campaign_id": tc_id,
             "outcome": "Service Done - 6080", "call_date": today_str, "notes": "Completed full PM at 6080",
         }).json()["id"]
         wa_ids = client.post("/api/whatsapp/bulk-log", json={
             "items": [{"veh_key": v_wa["veh_key"], "phone_e164": v_wa["owner_phone"], "bucket": "P3", "template_code": "T1", "lang": "bn"}],
-            "campaign_id": tc_id, "lang": "bn", "cre_name": "Sefali",
+            "campaign_id": tc_id, "lang": "bn", "cre_name": "Sefali (CRE)",
         }).json()["ids"]
 
         r_aud = client.get(f"/api/cre-audit?campaign_id={tc_id}&start_date={today_str}&end_date={today_str}")
         assert r_aud.status_code == 200, f"CRE audit failed: {r_aud.text}"
-        aud_sum = r_aud.json()["summary"]
+        aud_json = r_aud.json()
+        aud_sum = aud_json["summary"]
         assert aud_sum["attempted_calls"] == 2, f"Expected 2 attempted calls (excl. WA), got {aud_sum['attempted_calls']}"
         assert aud_sum["connected_calls"] == 1, f"Expected 1 actual connected call (excl. Not Reachable & WA), got {aud_sum['connected_calls']}"
         assert aud_sum["unconnected_calls"] == 1, f"Expected 1 unconnected attempt, got {aud_sum['unconnected_calls']}"
         assert aud_sum["service_done_6080"] == 1, f"Expected 1 Service Done - 6080, got {aud_sum['service_done_6080']}"
         assert aud_sum["whatsapp_sent"] == 1, f"Expected 1 WhatsApp Sent, got {aud_sum['whatsapp_sent']}"
+        # Verify 'Sefali' and 'Sefali (CRE)' merged into ONE scorecard row
+        sefali_rows = [sc for sc in aud_json["cre_scorecards"] if "sefali" in sc["cre_name"].lower()]
+        assert len(sefali_rows) == 1 and sefali_rows[0]["cre_name"] == "Sefali", f"Duplicate Sefali rows: {sefali_rows}"
+        assert sefali_rows[0]["attempted_calls"] == 2 and sefali_rows[0]["connected_calls"] == 1
+        # Verify dashboard summary exposes today_connected / today_attempted / my_today for the Progress Island
+        r_d_isl = client.get(f"/api/dashboard/summary?campaign_id={tc_id}").json()
+        assert "my_today" in r_d_isl and r_d_isl["outreach"]["today_connected"] == 1 and r_d_isl["outreach"]["today_attempted"] == 2
 
         r_aud_csv = client.get(f"/api/cre-audit/export?campaign_id={tc_id}&start_date={today_str}&end_date={today_str}")
         assert r_aud_csv.status_code == 200 and "Service Done - 6080" in r_aud_csv.text

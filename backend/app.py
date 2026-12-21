@@ -47,6 +47,7 @@ from backend.adaptive import (
     get_cooldown_suppressed_vehicles,
     get_cre_audit_report,
     get_due_callbacks,
+    normalize_cre_name,
     recalibrate_vehicle_on_odometer,
 )
 from backend.analytics import (
@@ -649,7 +650,10 @@ async def restore_backup(
 
 
 @protected_router.get("/api/dashboard/summary")
-def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
+def dashboard_summary(
+    campaign_id: int | None = Query(None),
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
     today = get_ist_today()
     with db_session(DB_PATH) as conn:
         counts = conn.execute(
@@ -708,6 +712,8 @@ def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
                        SUM(CASE WHEN outcome='Service Done - 6080' THEN 1 ELSE 0 END) AS service_done_6080,
                        SUM(CASE WHEN call_date = ? AND outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS today_attempted,
                        SUM(CASE WHEN call_date = ? AND outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS today_connected,
+                       SUM(CASE WHEN call_date = ? AND outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS today_unconnected,
+                       SUM(CASE WHEN call_date = ? AND outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS today_whatsapp,
                        SUM(CASE WHEN call_date = ? AND outcome = 'Booked' THEN 1 ELSE 0 END) AS today_booked,
                        SUM(CASE WHEN call_date = ? AND outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS today_service_done_6080,
                        SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
@@ -715,7 +721,7 @@ def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
                 FROM cre_outreach_log
                 WHERE campaign_id = ?
                 """,
-                (today, today, today, today, campaign_id),
+                (today, today, today, today, today, today, campaign_id),
             ).fetchone()
         else:
             outreach_row = conn.execute(
@@ -728,16 +734,52 @@ def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
                        SUM(CASE WHEN outcome='Service Done - 6080' THEN 1 ELSE 0 END) AS service_done_6080,
                        SUM(CASE WHEN call_date = ? AND outcome != 'WhatsApp Sent' THEN 1 ELSE 0 END) AS today_attempted,
                        SUM(CASE WHEN call_date = ? AND outcome NOT IN ('WhatsApp Sent', 'Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS today_connected,
+                       SUM(CASE WHEN call_date = ? AND outcome IN ('Not Reachable', 'Wrong Number') THEN 1 ELSE 0 END) AS today_unconnected,
+                       SUM(CASE WHEN call_date = ? AND outcome = 'WhatsApp Sent' THEN 1 ELSE 0 END) AS today_whatsapp,
                        SUM(CASE WHEN call_date = ? AND outcome = 'Booked' THEN 1 ELSE 0 END) AS today_booked,
                        SUM(CASE WHEN call_date = ? AND outcome = 'Service Done - 6080' THEN 1 ELSE 0 END) AS today_service_done_6080,
                        SUM(CASE WHEN verified_conversion_jc_no IS NOT NULL THEN 1 ELSE 0 END) AS verified_conversions,
                        COALESCE(SUM(recovered_revenue_inr), 0) AS recovered_revenue_inr
                 FROM cre_outreach_log
                 """,
-                (today, today, today, today),
+                (today, today, today, today, today, today),
             ).fetchone()
         outreach_dict = {k: (v or 0) for k, v in (dict(outreach_row) if outreach_row else {}).items()}
         outreach_dict["daily_target"] = camp_daily_cap
+
+        my_cre_name = normalize_cre_name(user.get("display_name") or user.get("username"))
+        my_cre_key = my_cre_name.lower()
+        my_params: list[Any] = [today]
+        my_where = "WHERE call_date = ?"
+        if campaign_id is not None:
+            my_where += " AND campaign_id = ?"
+            my_params.append(campaign_id)
+        my_today = {
+            "cre_name": my_cre_name,
+            "attempted": 0,
+            "connected": 0,
+            "unconnected": 0,
+            "booked": 0,
+            "service_done_6080": 0,
+            "whatsapp_sent": 0,
+            "daily_target": camp_daily_cap,
+        }
+        for mr in conn.execute(f"SELECT cre_name, outcome FROM cre_outreach_log {my_where}", my_params).fetchall():
+            if normalize_cre_name(mr["cre_name"]).lower() != my_cre_key:
+                continue
+            mo = mr["outcome"] or ""
+            if mo == "WhatsApp Sent":
+                my_today["whatsapp_sent"] += 1
+            else:
+                my_today["attempted"] += 1
+                if mo in ("Not Reachable", "Wrong Number"):
+                    my_today["unconnected"] += 1
+                else:
+                    my_today["connected"] += 1
+                if mo == "Booked":
+                    my_today["booked"] += 1
+                elif mo == "Service Done - 6080":
+                    my_today["service_done_6080"] += 1
 
         bl_pending = conn.execute("SELECT COUNT(*) FROM phone_blacklist WHERE status='suggested'").fetchone()[0]
         bl_active = conn.execute("SELECT COUNT(*) FROM phone_blacklist WHERE status='active'").fetchone()[0]
@@ -784,6 +826,7 @@ def dashboard_summary(campaign_id: int | None = Query(None)) -> dict[str, Any]:
         "revenue": dict(rev_row) if rev_row else {},
         "item_report": dict(item_row) if item_row else {},
         "outreach": outreach_dict,
+        "my_today": my_today,
         "blacklist": {"active": bl_active, "suggested_pending": bl_pending},
         "due_callbacks": due_callbacks,
         "adaptive": adaptive,
@@ -1137,7 +1180,7 @@ def log_disposition(payload: DispositionPayload) -> dict[str, Any]:
                 camp_id,
                 c_phone,
                 cdate,
-                payload.cre_name,
+                normalize_cre_name(payload.cre_name),
                 payload.bucket or vm["priority_bucket"],
                 payload.outcome,
                 payload.competitor_name,
@@ -1481,7 +1524,7 @@ def log_bulk_whatsapp(payload: BulkLogPayload) -> dict[str, Any]:
                     camp_id,
                     it.phone_e164,
                     cdate,
-                    payload.cre_name or "Sefali",
+                    normalize_cre_name(payload.cre_name or "Sefali"),
                     it.bucket or vm["priority_bucket"],
                     f"Bulk WA ({it.template_code}/{(it.lang or payload.lang).upper()})",
                 ),

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timedelta
 import math
+import re
 import sqlite3
 from typing import Any
 
@@ -19,6 +20,18 @@ from backend.whatsapp import get_ist_now, get_ist_today
 WHATSAPP_OUTCOMES = {"WhatsApp Sent"}
 UNCONNECTED_CALL_OUTCOMES = {"Not Reachable", "Wrong Number"}
 POSITIVE_OUTCOMES = {"Booked", "Service Done - 6080"}
+
+
+def normalize_cre_name(name: str | None) -> str:
+    """Unify variants like 'Sefali', 'sefali', 'Sefali (CRE)' -> 'Sefali'."""
+    s = (name or "").strip()
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", s)
+    s = " ".join(s.split())
+    if not s:
+        return "Unknown"
+    if s.islower() or s.isupper():
+        return s.title()
+    return s
 
 
 def classify_outreach_outcome(outcome: str | None) -> str:
@@ -124,7 +137,7 @@ def compute_adaptive_weights(conn: sqlite3.Connection, campaign_id: int | None =
             lbl = (r["competitor_name"] or out).strip()
             objections[lbl] += 1
 
-        cre = r["cre_name"] or "Unknown"
+        cre = normalize_cre_name(r["cre_name"])
         if cre not in cre_stats:
             cre_stats[cre] = {
                 "cre_name": cre,
@@ -627,13 +640,13 @@ def get_cre_audit_report(
     overdue_cb_by_cre: dict[str, int] = defaultdict(int)
     for vk, info in latest_veh_map.items():
         if info["outcome"] == "Callback Scheduled" and info.get("callback_date") and info["callback_date"] < today_ist:
-            overdue_cb_by_cre[(info["cre_name"] or "Unknown").strip()] += 1
+            overdue_cb_by_cre[normalize_cre_name(info["cre_name"])] += 1
 
     # Seed scorecard with active CRE users so zero-call CREs are visible immediately
     scorecards: dict[str, dict[str, Any]] = {}
 
     def _ensure_cre(label: str) -> dict[str, Any]:
-        clean = (label or "Unknown").strip()
+        clean = normalize_cre_name(label)
         key = clean.lower()
         if key not in scorecards:
             scorecards[key] = {
@@ -680,11 +693,14 @@ def get_cre_audit_report(
     last_phone_dt_by_cre_day: dict[tuple[str, str], datetime] = {}
     annotated_logs: list[dict[str, Any]] = []
 
+    cre_filter_norm = normalize_cre_name(cre_name).lower() if (cre_name and cre_name.upper() != "ALL") else None
+
     for r in raw_rows:
         out = (r.get("outcome") or "").strip()
         ctype = classify_outreach_outcome(out)
         ist_dt = _utc_str_to_ist_dt(r.get("created_at"))
-        c_label = (r.get("cre_name") or "Unknown").strip()
+        c_label = normalize_cre_name(r.get("cre_name"))
+        r["cre_name"] = c_label
         c_key = c_label.lower()
         c_date = r.get("call_date") or today_ist
 
@@ -698,7 +714,7 @@ def get_cre_audit_report(
         if overdue_cb_by_cre.get(c_label, 0) > sc["overdue_callbacks"]:
             sc["overdue_callbacks"] = overdue_cb_by_cre[c_label]
 
-        if not cre_name or cre_name.upper() == "ALL" or c_key == cre_name.strip().lower():
+        if not cre_filter_norm or c_key == cre_filter_norm:
             if ist_dt:
                 hh = max(9, min(20, ist_dt.hour))
                 hourly_map[hh][ctype] += 1
@@ -805,7 +821,7 @@ def get_cre_audit_report(
     s_q = (search or "").strip().lower()
     filtered_logs: list[dict[str, Any]] = []
     for r in reversed(annotated_logs):
-        if cre_name and cre_name.upper() != "ALL" and (r.get("cre_name") or "").strip().lower() != cre_name.strip().lower():
+        if cre_filter_norm and (r.get("cre_name") or "").lower() != cre_filter_norm:
             continue
         if call_type and call_type.upper() != "ALL" and r["call_type"] != call_type:
             continue
@@ -817,7 +833,7 @@ def get_cre_audit_report(
                 continue
         filtered_logs.append(r)
 
-    sum_cres = [c for c in cre_list if not cre_name or cre_name.upper() == "ALL" or c["cre_name"].lower() == cre_name.strip().lower()]
+    sum_cres = [c for c in cre_list if not cre_filter_norm or c["cre_name"].lower() == cre_filter_norm]
     t_att = sum(c["attempted_calls"] for c in sum_cres)
     t_conn = sum(c["connected_calls"] for c in sum_cres)
     t_unc = sum(c["unconnected_calls"] for c in sum_cres)

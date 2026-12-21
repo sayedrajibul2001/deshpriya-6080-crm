@@ -179,7 +179,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
         }],
         campaign_id: activeCampaign?.id || null,
         lang: item.lang || bLang,
-        cre_name: currentUser?.display_name || "Sefali",
+        cre_name: (currentUser?.display_name || "Sefali").replace(/\s*\([^)]*\)\s*$/, "").trim() || "Sefali",
       });
       setSessionSent((prev) => new Set(prev).add(item.phone_e164));
       showBulkToast(`Opened WhatsApp & logged sent for ${item.reg_no || item.customer_name}`);
@@ -213,7 +213,7 @@ export default function WhatsAppReportPage({ istLock, refreshTick, activeCampaig
         })),
         campaign_id: activeCampaign?.id || null,
         lang: bLang,
-        cre_name: currentUser?.display_name || "Sefali",
+        cre_name: (currentUser?.display_name || "Sefali").replace(/\s*\([^)]*\)\s*$/, "").trim() || "Sefali",
       });
       setSessionSent((prev) => {
         const next = new Set(prev);

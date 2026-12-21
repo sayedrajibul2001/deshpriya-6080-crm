@@ -19,8 +19,9 @@ const OUTCOMES = [
 export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cres = [], onClose, onSaved, onBlacklist }) {
   const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
   const creOptions = cres.length ? cres : ["Sefali", "Mukesh", "Dinesh"];
+  const cleanDisplay = (currentUser?.display_name || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
   const matchedCre = creOptions.find(
-    (c) => currentUser?.display_name && c.toLowerCase() === currentUser.display_name.toLowerCase()
+    (c) => cleanDisplay && c.toLowerCase() === cleanDisplay.toLowerCase()
   );
   const defaultCre = matchedCre || creOptions[0];
 
