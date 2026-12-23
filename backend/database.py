@@ -310,7 +310,18 @@ CREATE TABLE IF NOT EXISTS vehicles_master (
     action_reason TEXT,
     last_call_date TEXT,
     last_disposition TEXT,
-    last_callback_date TEXT
+    last_callback_date TEXT,
+    srm_lead_status TEXT,
+    srm_last_call_status TEXT,
+    srm_process_type TEXT,
+    srm_service_due_dt TEXT,
+    srm_booking_id TEXT,
+    srm_booking_taken INTEGER DEFAULT 0,
+    srm_converted INTEGER DEFAULT 0,
+    srm_lost_customer INTEGER DEFAULT 0,
+    srm_telematics_enabled TEXT,
+    srm_last_service_dt TEXT,
+    srm_last_service_km REAL
 );
 CREATE INDEX IF NOT EXISTS idx_vm_bucket ON vehicles_master(priority_bucket, priority_rank_score DESC);
 CREATE INDEX IF NOT EXISTS idx_vm_chassis ON vehicles_master(chassis_no);
@@ -319,6 +330,61 @@ CREATE INDEX IF NOT EXISTS idx_vm_fs ON vehicles_master(next_fs_stage, predicted
 CREATE INDEX IF NOT EXISTS idx_vm_pm ON vehicles_master(pm_status, predicted_next_pm_dt);
 CREATE INDEX IF NOT EXISTS idx_vm_owner_ph ON vehicles_master(owner_phone);
 CREATE INDEX IF NOT EXISTS idx_vm_driver_ph ON vehicles_master(driver_phone);
+
+CREATE TABLE IF NOT EXISTS srm_leads (
+    srm_key TEXT PRIMARY KEY,
+    chassis_no TEXT NOT NULL,
+    reg_no TEXT,
+    engine_no TEXT,
+    model TEXT,
+    state_name TEXT,
+    cal_day TEXT,
+    cal_month TEXT,
+    lead_gen_dt TEXT,
+    process_type TEXT,
+    sub_process TEXT,
+    service_type TEXT,
+    prediction_logic TEXT,
+    sale_dt TEXT,
+    service_due_dt TEXT,
+    last_service_dt TEXT,
+    last_service_km REAL,
+    last_service_type TEXT,
+    last_service_dealer TEXT,
+    srm_customer_type TEXT,
+    telematics_enabled TEXT,
+    rr_status TEXT,
+    flagged_status TEXT,
+    lead_status TEXT,
+    last_call_status TEXT,
+    attempts INTEGER DEFAULT 0,
+    first_attempted_dt TEXT,
+    last_attempted_dt TEXT,
+    first_contacted_dt TEXT,
+    last_contacted_dt TEXT,
+    booking_taken INTEGER DEFAULT 0,
+    booking_id TEXT,
+    booking_slot TEXT,
+    bay_no TEXT,
+    booking_duration TEXT,
+    first_booking_dt TEXT,
+    last_booking_dt TEXT,
+    converted INTEGER DEFAULT 0,
+    conversion_type TEXT,
+    actual_service_type TEXT,
+    jc_ro_no TEXT,
+    jc_ro_open_dt TEXT,
+    jc_ro_bill_dt TEXT,
+    jc_ro_workshop TEXT,
+    lost_customer INTEGER DEFAULT 0,
+    visit_soon_case TEXT,
+    campaign_id_srm TEXT,
+    campaign_desc_srm TEXT,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_srm_chassis ON srm_leads(chassis_no);
+CREATE INDEX IF NOT EXISTS idx_srm_month ON srm_leads(cal_month);
+CREATE INDEX IF NOT EXISTS idx_srm_due ON srm_leads(service_due_dt);
 
 CREATE TABLE IF NOT EXISTS cre_outreach_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -442,6 +508,25 @@ def init_db(db_path: Path | str = DB_PATH) -> None:
             conn.execute("ALTER TABLE cre_outreach_log ADD COLUMN contact_phone TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_outreach_camp_phone ON cre_outreach_log(campaign_id, contact_phone)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_outreach_camp_veh ON cre_outreach_log(campaign_id, veh_key)")
+
+        # Safe additive migration for VECV SRM columns on vehicles_master
+        vm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(vehicles_master)").fetchall()}
+        srm_vm_cols = [
+            ("srm_lead_status", "TEXT"),
+            ("srm_last_call_status", "TEXT"),
+            ("srm_process_type", "TEXT"),
+            ("srm_service_due_dt", "TEXT"),
+            ("srm_booking_id", "TEXT"),
+            ("srm_booking_taken", "INTEGER DEFAULT 0"),
+            ("srm_converted", "INTEGER DEFAULT 0"),
+            ("srm_lost_customer", "INTEGER DEFAULT 0"),
+            ("srm_telematics_enabled", "TEXT"),
+            ("srm_last_service_dt", "TEXT"),
+            ("srm_last_service_km", "REAL"),
+        ]
+        for col_name, col_type in srm_vm_cols:
+            if col_name not in vm_cols:
+                conn.execute(f"ALTER TABLE vehicles_master ADD COLUMN {col_name} {col_type}")
 
         # Seed default active campaign if none exist
         camp_cnt = conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0]

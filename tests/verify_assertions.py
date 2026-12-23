@@ -598,6 +598,36 @@ def run_all_assertions() -> None:
         client.delete(f"/api/campaigns/{tc_id}")
         print("[PASS] 9q. CRE Activity & Audit (Actual vs Attempted + Service Done - 6080 + CSV) OK")
 
+        # 9r. VECV BI SRM integration (Source #8), funnel accuracy, CRM phone enrichment & WB29A9407 fix
+        with db_session(DB_PATH) as conn:
+            srm_cnt = conn.execute("SELECT COUNT(*) FROM srm_leads").fetchone()[0]
+            assert srm_cnt == 127, f"Expected 127 srm_leads rows, got {srm_cnt}"
+            wb_row = conn.execute(
+                "SELECT pm_status, srm_last_service_dt, srm_last_service_km FROM vehicles_master WHERE reg_no = 'WB29A9407'"
+            ).fetchone()
+            assert wb_row is not None, "WB29A9407 missing from vehicles_master"
+            assert wb_row["pm_status"] != "Dormant (>2yr)", f"WB29A9407 still Dormant despite 2026 SRM service: {dict(wb_row)}"
+
+        r_srm_bns = client.get("/api/srm?month=ALL&tab=booked_no_show")
+        assert r_srm_bns.status_code == 200, f"GET /api/srm failed: {r_srm_bns.text}"
+        srm_bns_data = r_srm_bns.json()
+        assert srm_bns_data["count"] == 23, f"Expected 23 Booked No-Shows, got {srm_bns_data['count']}"
+        matched_bns = [it for it in srm_bns_data["items"] if it.get("crm_matched") == 1]
+        assert len(matched_bns) > 0
+        for it in matched_bns:
+            ph = it.get("owner_phone") or it.get("driver_phone")
+            assert ph and len(ph) == 12 and ph.startswith("91"), f"Missing/invalid CRM phone on SRM no-show {it['chassis_no']}: {ph}"
+
+        r_srm_csv = client.get("/api/srm/export?month=ALL&tab=booked_no_show")
+        assert r_srm_csv.status_code == 200
+        assert "owner_phone" in r_srm_csv.text and "booking_id" in r_srm_csv.text
+
+        # Vehicle 360 drawer returns srm_leads
+        sample_srm_vk = srm_bns_data["items"][0]["veh_key"]
+        r_vd_srm = client.get(f"/api/vehicles/{sample_srm_vk}")
+        assert r_vd_srm.status_code == 200 and len(r_vd_srm.json().get("srm_leads", [])) >= 1
+        print(f"[PASS] 9r. VECV BI SRM integration OK (rows={srm_cnt}, no_shows=23, matched_with_phone={len(matched_bns)}/{len(matched_bns)}, WB29A9407={wb_row['pm_status']})")
+
         r_spa = client.get("/")
         assert r_spa.status_code == 200 and "Deshpriya Engineering (6080)" in r_spa.text
         print("[PASS] 9i. React SPA production bundle served at GET /")

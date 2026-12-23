@@ -12,6 +12,7 @@ import NextFSPage from "./pages/NextFSPage";
 import PMVehiclesPage from "./pages/PMVehiclesPage";
 import BestROIPage from "./pages/BestROIPage";
 import CampaignOptimizerPage from "./pages/CampaignOptimizerPage";
+import VECVSRMPage from "./pages/VECVSRMPage";
 import WhatsAppReportPage from "./pages/WhatsAppReportPage";
 import CRETrackerPage from "./pages/CRETrackerPage";
 import BlacklistEntitiesPage from "./pages/BlacklistEntitiesPage";
@@ -26,6 +27,7 @@ const TITLES = {
   pm_vehicles: "Preventive Maintenance & Major Overhaul",
   best_roi: "Best ROI Call List (Date Range)",
   campaign_opt: "Campaign Conversion Optimizer",
+  vecv_srm: "VECV SRM Command & Funnel Tracker",
   whatsapp_report: "Daily Boss WhatsApp Brief & Campaign Exports",
   cre_tracker: "CRE Activity, Call History & Accountability Audit",
   blacklist: "Phone Blacklist Manager & Fleet Resolution",
@@ -352,6 +354,16 @@ export default function App() {
               onCampaignUpdated={updateActiveCampaign}
               onSelectVehicle={setSelectedVehKey}
               onBlacklist={handleQuickBlacklist}
+              refreshTick={refreshTick}
+            />
+          )}
+          {activeTab === "vecv_srm" && (
+            <VECVSRMPage
+              activeCampaign={activeCampaign}
+              currentUser={currentUser}
+              onSelectVehicle={setSelectedVehKey}
+              onBlacklist={handleQuickBlacklist}
+              onOpenUpload={() => setShowUpload(true)}
               refreshTick={refreshTick}
             />
           )}

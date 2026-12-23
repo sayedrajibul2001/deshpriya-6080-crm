@@ -9,6 +9,7 @@ const FILE_TYPES = [
   { value: "free_service", label: "Free Service Opportunities (.csv)" },
   { value: "visit_25km", label: "VISIT 1Y 25KM Telematics (.csv)" },
   { value: "density", label: "Density Merged Telematics (.csv)" },
+  { value: "bi_srm", label: "VECV BI SRM Report (.csv)" },
 ];
 
 export default function UploadModal({ onClose, onComplete }) {

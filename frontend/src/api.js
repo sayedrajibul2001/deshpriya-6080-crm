@@ -94,6 +94,11 @@ export const api = {
     return req(`/pm-vehicles?${sp.toString()}`);
   },
   consumablesForecast: (days = 15) => req(`/store/consumables-forecast?days_ahead=${days}`),
+  vecvSrm: (params = {}) => {
+    const sp = new URLSearchParams(params);
+    return req(`/srm?${sp.toString()}`);
+  },
+  vecvSrmCsvUrl: (params = {}) => `/api/srm/export?${new URLSearchParams(params).toString()}`,
   bestROI: (params = {}) => {
     const sp = new URLSearchParams(params);
     return req(`/call-lists/best-roi?${sp.toString()}`);

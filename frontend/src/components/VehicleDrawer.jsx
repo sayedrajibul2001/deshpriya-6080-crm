@@ -274,6 +274,44 @@ export default function VehicleDrawer({ vehKey, activeCampaign, currentUser, cre
               )}
             </div>
 
+            {/* VECV BI SRM Lead Card */}
+            {data.srm_leads?.length > 0 && (
+              <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/50 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-bold text-amber-950 uppercase">
+                    VECV BI SRM Leads ({data.srm_leads.length})
+                  </div>
+                  {data.srm_leads[0].booking_taken === 1 && data.srm_leads[0].converted !== 1 && (
+                    <span className="px-2 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
+                      BOOKED NO-SHOW
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  {data.srm_leads.map((sl) => (
+                    <div key={sl.srm_key} className="bg-white p-2.5 rounded-lg border border-amber-200/70 text-xs space-y-0.5">
+                      <div className="flex flex-wrap justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {sl.cal_month} • {sl.process_type || sl.service_type || "SRM"}
+                        </span>
+                        <span className="font-semibold text-indigo-700">{sl.lead_status || "Open"}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Due: <b>{sl.service_due_dt || "—"}</b> | Call: {sl.last_call_status || "—"} ({sl.attempts || 0})
+                        {sl.booking_id ? ` | Booking: ${sl.booking_id}` : ""}
+                        {sl.jc_ro_no ? ` | JC/RO: ${sl.jc_ro_no}` : ""}
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Pan-India Last Service: <b>{sl.last_service_dt || "—"}</b>{" "}
+                        {sl.last_service_km ? `(${fmtNum(sl.last_service_km)} km)` : ""}
+                        {sl.lost_customer === 1 && <span className="ml-2 text-rose-700 font-bold">• LOST</span>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Schedule & OEM Pre-Quote */}
             <div className="p-4 rounded-xl border border-slate-200 space-y-2">
               <div className="flex items-center justify-between">

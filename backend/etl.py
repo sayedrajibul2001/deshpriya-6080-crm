@@ -51,6 +51,7 @@ SOURCE_FILES = {
     "density": "density merged.csv",
     "visit_25km": "VISIT 1Y 25KM.csv",
     "item_report": "Item Report Historical ALLTIME.csv",
+    "bi_srm": "BI SRM Report.csv",
 }
 
 
@@ -918,6 +919,148 @@ def _rebuild_item_intel_and_bom(conn: sqlite3.Connection) -> None:
     )
 
 
+def _clean_srm_val(val: Any) -> str | None:
+    s = strip_bom(val)
+    if not s or s in ("#", "No data", "no data", "NULL", "null", "N/A", "-"):
+        return None
+    return s
+
+
+def _parse_srm_date(val: Any) -> str | None:
+    s = _clean_srm_val(val)
+    if not s:
+        return None
+    # VECV BI SRM uses DD.MM.YYYY
+    if len(s) >= 10 and s[2] == "." and s[5] == ".":
+        return _to_iso_date(s[:10], fmt="%d.%m.%Y")
+    return _to_iso_date(s, dayfirst=True)
+
+
+def ingest_bi_srm(conn: sqlite3.Connection, file_path: Path) -> tuple[int, int]:
+    """Ingest VECV BI SRM Report.csv (Source #8) idempotently into srm_leads."""
+    t0 = time.time()
+    df = pd.read_csv(file_path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    df.columns = [strip_bom(c) for c in df.columns]
+
+    existing_keys = {
+        r["srm_key"] for r in conn.execute("SELECT srm_key FROM srm_leads").fetchall()
+    }
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows: list[tuple[Any, ...]] = []
+    seen_new: set[str] = set()
+
+    for _, r in df.iterrows():
+        chassis = clean_upper(_clean_srm_val(r.get("Chassis No.")))
+        if not chassis:
+            continue
+        cal_day = _parse_srm_date(r.get("Calendar Day"))
+        cal_month = clean_upper(_clean_srm_val(r.get("Calendar Year/Month")))
+        lead_gen_dt = _parse_srm_date(r.get("Lead Generation Date"))
+        process_type = _clean_srm_val(r.get("Process Type"))
+        srm_key = f"{chassis}|{lead_gen_dt or cal_day or cal_month or 'ND'}|{process_type or 'GEN'}"
+        if srm_key not in existing_keys:
+            seen_new.add(srm_key)
+
+        booking_taken = 1 if (clean_upper(_clean_srm_val(r.get("Booking Taken"))) == "YES") else 0
+        converted = 1 if (clean_upper(_clean_srm_val(r.get("Conversion Status"))) == "YES") else 0
+        lost_customer = 1 if (clean_upper(_clean_srm_val(r.get("Lost Customer"))) == "YES") else 0
+        attempts_raw = parse_number(_clean_srm_val(r.get("Attempts")))
+        attempts = int(attempts_raw) if attempts_raw is not None else 0
+        last_svc_km = parse_number(_clean_srm_val(r.get("Last Service Km")))
+
+        rows.append((
+            srm_key,
+            chassis,
+            clean_upper(_clean_srm_val(r.get("Registration Number"))),
+            clean_upper(_clean_srm_val(r.get("Engine No"))),
+            _clean_srm_val(r.get("Model")),
+            _clean_srm_val(r.get("State.1") or r.get("State")),
+            cal_day,
+            cal_month,
+            lead_gen_dt,
+            process_type,
+            _clean_srm_val(r.get("Sub Process")),
+            _clean_srm_val(r.get("Service Type")),
+            _clean_srm_val(r.get("Prediction Logic")),
+            _parse_srm_date(r.get("Sale Date")),
+            _parse_srm_date(r.get("Service Due Date")),
+            _parse_srm_date(r.get("Last Service Date")),
+            last_svc_km,
+            _clean_srm_val(r.get("Last Service Type")),
+            _clean_srm_val(r.get("Last Service Dealer")),
+            _clean_srm_val(r.get("SRM Customer Type")),
+            _clean_srm_val(r.get("Telematics Enabled Chassis")),
+            _clean_srm_val(r.get("RR Status")),
+            _clean_srm_val(r.get("Flagged Status")),
+            _clean_srm_val(r.get("Lead Status")),
+            _clean_srm_val(r.get("Last Call Status")),
+            attempts,
+            _parse_srm_date(r.get("First Attempted Date")),
+            _parse_srm_date(r.get("Last Attempted Date")),
+            _parse_srm_date(r.get("First Contacted Date")),
+            _parse_srm_date(r.get("Last Contacted Date")),
+            booking_taken,
+            _clean_srm_val(r.get("Booking Id")),
+            _clean_srm_val(r.get("Booking Slot")),
+            _clean_srm_val(r.get("Bay No.")),
+            _clean_srm_val(r.get("Booking Duration")),
+            _parse_srm_date(r.get("First Booking Date")),
+            _parse_srm_date(r.get("Last Booking Date")),
+            converted,
+            _clean_srm_val(r.get("Type of Conversion")),
+            _clean_srm_val(r.get("Actual Service Type")),
+            _clean_srm_val(r.get("JC/RO No.")),
+            _parse_srm_date(r.get("JC/RO Open Date")),
+            _parse_srm_date(r.get("JC/RO Bill Date")),
+            _clean_srm_val(r.get("JC/RO Workshop")),
+            lost_customer,
+            _clean_srm_val(r.get("Visit Soon Case")),
+            _clean_srm_val(r.get("Campaign Id")),
+            _clean_srm_val(r.get("Campaign Id Description")),
+            now_iso,
+        ))
+
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO srm_leads (
+            srm_key, chassis_no, reg_no, engine_no, model, state_name,
+            cal_day, cal_month, lead_gen_dt, process_type, sub_process,
+            service_type, prediction_logic, sale_dt, service_due_dt,
+            last_service_dt, last_service_km, last_service_type, last_service_dealer,
+            srm_customer_type, telematics_enabled, rr_status, flagged_status,
+            lead_status, last_call_status, attempts,
+            first_attempted_dt, last_attempted_dt, first_contacted_dt, last_contacted_dt,
+            booking_taken, booking_id, booking_slot, bay_no, booking_duration,
+            first_booking_dt, last_booking_dt, converted, conversion_type,
+            actual_service_type, jc_ro_no, jc_ro_open_dt, jc_ro_bill_dt, jc_ro_workshop,
+            lost_customer, visit_soon_case, campaign_id_srm, campaign_desc_srm, updated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?
+        )
+        """,
+        rows,
+    )
+    delta = len(seen_new)
+    conn.execute(
+        """
+        INSERT INTO ingest_runs(run_at, source_name, rows_read, rows_upserted, delta_rows, duration_sec, notes)
+        VALUES (datetime('now'), 'bi_srm', ?, ?, ?, ?, ?)
+        """,
+        (len(df), len(rows), delta, round(time.time() - t0, 2), file_path.name),
+    )
+    return len(rows), delta
+
+
 def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
     """Run Union-Find entity resolution, score all vehicles, assign P1-P5, and attribute conversions."""
     conn.execute("DELETE FROM customers_master")
@@ -1033,6 +1176,16 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
         r["chassis_no"]: dict(r)
         for r in conn.execute("SELECT * FROM telematics_unified").fetchall()
     }
+    srm_map: dict[str, dict[str, Any]] = {}
+    for sr in conn.execute(
+        """
+        SELECT * FROM srm_leads
+        ORDER BY COALESCE(lead_gen_dt, cal_day, '') DESC, COALESCE(service_due_dt, '') DESC, srm_key DESC
+        """
+    ).fetchall():
+        ch = sr["chassis_no"]
+        if ch not in srm_map:
+            srm_map[ch] = dict(sr)
 
     # 3. Ageing aggregation per sales invoice, customer code, and customer name
     age_by_sales: dict[str, float] = defaultdict(float)
@@ -1083,7 +1236,7 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
 
     # 4. Entity Resolution (Union-Find across all retail customer identifiers)
     # Build nodes keyed by normalized name (or SAP code) + link via shared chassis and shared phone
-    all_veh_keys = set(gr_by_veh.keys()) | set(fs_map.keys()) | set(tele_map.keys()) | set(intel_map.keys())
+    all_veh_keys = set(gr_by_veh.keys()) | set(fs_map.keys()) | set(tele_map.keys()) | set(intel_map.keys()) | set(srm_map.keys())
 
     raw_nodes: dict[str, dict[str, Any]] = {}
     chassis_to_nodes: dict[str, set[str]] = defaultdict(set)
@@ -1122,6 +1275,7 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
         it = intel_map.get(vk)
         fs = fs_map.get(vk)
         tm = tele_map.get(vk)
+        srm = srm_map.get(vk)
         ph = (
             normalize_phone(fs["owner_phone"], active_bl) if fs and fs.get("owner_phone") else None
         ) or (
@@ -1270,6 +1424,7 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
         it = intel_map.get(vk)
         fs = fs_map.get(vk)
         tm = tele_map.get(vk)
+        srm = srm_map.get(vk)
 
         cname = None
         if g and g["last_non_vecv_cust"]:
@@ -1297,10 +1452,11 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
         it = intel_map.get(vk)
         fs = fs_map.get(vk)
         tm = tele_map.get(vk)
+        srm = srm_map.get(vk)
 
         chassis_no = (g["chassis_no"] if g else None) or vk
-        reg_no = (g["reg_no"] if g else None) or (fs["reg_no"] if fs else None) or (tm["reg_no"] if tm else None)
-        model = (g["model"] if g else None) or (tm["mpg_model"] if tm else None) or (it["model_desc"] if it else None) or ""
+        reg_no = (g["reg_no"] if g else None) or (fs["reg_no"] if fs else None) or (tm["reg_no"] if tm else None) or (srm["reg_no"] if srm else None)
+        model = (g["model"] if g else None) or (tm["mpg_model"] if tm else None) or (it["model_desc"] if it else None) or (srm["model"] if srm else None) or ""
         segment = (g["segment"] if g else None) or (tm["division"] if tm else None) or ""
         fuel_type = (tm["fuel_type"] if tm else None) or ("CNG" if "CNG" in model.upper() else "DIESEL")
         mileage_unit = (g["mileage_unit"] if g else None) or "KM"
@@ -1413,18 +1569,29 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
 
         if last_pm_odo is None and g:
             last_pm_odo = g["last_odo"]
+        srm_last_svc_dt = srm.get("last_service_dt") if srm else None
+        srm_last_svc_km = srm.get("last_service_km") if srm else None
         last_odo = max(
             [x for x in [
                 g["last_odo"] if g else None,
                 it["last_jc_odo"] if it else None,
                 fs["mileage"] if fs else None,
+                srm_last_svc_km,
             ] if x is not None and x > 0],
             default=None,
         )
+        # Prefer newer Pan-India SRM service date as last_odo_dt anchor without altering last_6080_visit_dt
         last_odo_dt = last_6080_dt or (it["last_jc_dt"] if it else None) or (fs["fs1_date"] if fs else None) or install_dt
+        if srm_last_svc_dt and (not last_odo_dt or srm_last_svc_dt > last_odo_dt):
+            last_odo_dt = srm_last_svc_dt
 
         days_since_last = _days_between(last_6080_dt, SNAPSHOT_DATE) if last_6080_dt else None
-        days_since_pm = _days_between(last_pm_dt, SNAPSHOT_DATE) if last_pm_dt else days_since_last
+        effective_last_active_dt = max(
+            [d for d in [last_6080_dt, srm_last_svc_dt] if d],
+            default=None,
+        )
+        effective_days_since = _days_between(effective_last_active_dt, SNAPSHOT_DATE) if effective_last_active_dt else None
+        days_since_pm = _days_between(last_pm_dt, SNAPSHOT_DATE) if last_pm_dt else effective_days_since
 
         # Projected odometer as of SNAPSHOT_DATE
         projected_odo = last_odo
@@ -1458,13 +1625,13 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
         predicted_next_pm_dt = None
         if days_since_pm is not None:
             pm_cycle_ratio = round(days_since_pm / expected_pm_days, 2)
-            if days_since_last is not None and days_since_last > 730:
+            if effective_days_since is not None and effective_days_since > 730:
                 pm_status = "Dormant (>2yr)"
             elif days_since_pm <= 90 or pm_cycle_ratio < 0.75:
                 pm_status = "Healthy / Not Due Yet"
             elif pm_cycle_ratio <= 1.15:
                 pm_status = "PM Due Window"
-            elif pm_cycle_ratio <= 1.75 or (days_since_last is not None and days_since_last <= 180):
+            elif pm_cycle_ratio <= 1.75 or (effective_days_since is not None and effective_days_since <= 180):
                 pm_status = "Overdue / Slipping"
             else:
                 pm_status = "Truly Churned (<2yr)"
@@ -1676,6 +1843,29 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
                 action_reason = f"25km Corridor Conquest ({days_25km}d/yr, {fsize} truck fleet)"
                 rec_tpl = "T8" if ceb else "T4"
 
+            # Promote open actionable 6080 VECV SRM leads that had no bucket
+            if priority_bucket is None and srm and is_6080:
+                srm_st = srm.get("lead_status") or ""
+                srm_open = (
+                    (srm.get("booking_taken") == 1 and srm.get("converted") != 1)
+                    or (srm_st not in ("", "No Service", "SYSTEM REMOVED", "Booking Confirmed") and srm.get("converted") != 1)
+                )
+                if srm_open:
+                    if srm.get("lost_customer") == 1:
+                        priority_bucket = "P1"
+                        rank_score = max(1500.0, ltv_6080)
+                        action_reason = f"SRM Lost Customer Win-Back ({srm_st or 'Open'})"
+                        rec_tpl = "T8" if ceb else "T4"
+                    else:
+                        priority_bucket = "P3"
+                        rank_score = max(1000.0, ltv_6080)
+                        action_reason = (
+                            f"SRM Booked No-Show ({srm.get('booking_id') or 'Pending'})"
+                            if (srm.get("booking_taken") == 1 and srm.get("converted") != 1)
+                            else f"SRM Open Lead ({srm_st})"
+                        )
+                        rec_tpl = "T8" if ceb else "T1"
+
         # Composite Revenue-at-Risk Score (0-100)
         rar = 0.0
         if priority_bucket:
@@ -1757,6 +1947,17 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
             disp.get("call_date"),
             disp.get("outcome"),
             disp.get("callback_date"),
+            srm.get("lead_status") if srm else None,
+            srm.get("last_call_status") if srm else None,
+            srm.get("process_type") if srm else None,
+            srm.get("service_due_dt") if srm else None,
+            srm.get("booking_id") if srm else None,
+            int(srm.get("booking_taken") or 0) if srm else 0,
+            int(srm.get("converted") or 0) if srm else 0,
+            int(srm.get("lost_customer") or 0) if srm else 0,
+            srm.get("telematics_enabled") if srm else None,
+            srm_last_svc_dt,
+            srm_last_svc_km,
         ))
 
     conn.executemany(
@@ -1777,7 +1978,10 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
             last_t4_t1_hours, breakdowns_90d, is_local_medinipur,
             days_25km_1y, instances_25km_1y, haversine_km,
             priority_bucket, priority_rank_score, revenue_at_risk_score, est_ticket_inr,
-            recommended_template, action_reason, last_call_date, last_disposition, last_callback_date
+            recommended_template, action_reason, last_call_date, last_disposition, last_callback_date,
+            srm_lead_status, srm_last_call_status, srm_process_type, srm_service_due_dt,
+            srm_booking_id, srm_booking_taken, srm_converted, srm_lost_customer,
+            srm_telematics_enabled, srm_last_service_dt, srm_last_service_km
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
@@ -1794,7 +1998,10 @@ def rebuild_customers_and_vehicles(conn: sqlite3.Connection) -> dict[str, int]:
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, ?, ?,
-            ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?
         )
         """,
         vehicle_rows,
@@ -1978,6 +2185,8 @@ def run_full_etl(data_dir: Path | str = BASE_DIR, db_path: Path | str = DB_PATH)
         fs_n, fs_d = ingest_free_service_opp(conn, dpath / SOURCE_FILES["free_service"])
         tm_n, tm_d = ingest_telematics(conn, dpath / SOURCE_FILES["density"], dpath / SOURCE_FILES["visit_25km"])
         ir_n, ir_d = ingest_item_report(conn, dpath / SOURCE_FILES["item_report"])
+        srm_path = dpath / SOURCE_FILES["bi_srm"]
+        srm_n, srm_d = ingest_bi_srm(conn, srm_path) if srm_path.exists() else (0, 0)
         summary = rebuild_customers_and_vehicles(conn)
 
     return {
@@ -1988,6 +2197,7 @@ def run_full_etl(data_dir: Path | str = BASE_DIR, db_path: Path | str = DB_PATH)
             "free_service_opp": {"rows": fs_n, "delta": fs_d},
             "telematics_unified": {"rows": tm_n, "delta": tm_d},
             "item_lines": {"rows": ir_n, "delta": ir_d},
+            "bi_srm": {"rows": srm_n, "delta": srm_d},
         },
         "summary": summary,
     }
@@ -2005,6 +2215,8 @@ def ingest_single_source(file_type: str, file_path: Path, db_path: Path | str = 
             rows, delta = ingest_free_service_opp(conn, file_path)
         elif file_type == "item_report":
             rows, delta = ingest_item_report(conn, file_path)
+        elif file_type == "bi_srm":
+            rows, delta = ingest_bi_srm(conn, file_path)
         elif file_type in ("density", "visit_25km"):
             d_path = file_path if file_type == "density" else (BASE_DIR / SOURCE_FILES["density"])
             v_path = file_path if file_type == "visit_25km" else (BASE_DIR / SOURCE_FILES["visit_25km"])

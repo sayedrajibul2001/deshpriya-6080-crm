@@ -56,6 +56,7 @@ from backend.analytics import (
     get_consumables_forecast,
     get_pm_vehicles,
     get_predictable_next_fs,
+    get_vecv_srm_dashboard,
 )
 from backend.config import BASE_DIR, DB_PATH, DEFAULT_CRES, SNAPSHOT_DATE, UPLOADS_DIR
 from backend.database import db_session, init_db
@@ -980,6 +981,13 @@ def vehicle_detail(veh_key: str, campaign_id: int | None = Query(None)) -> dict[
         enrich_with_campaign_status(conn, [v], campaign_id=campaign_id)
         fs_rec = conn.execute("SELECT * FROM free_service_opp WHERE chassis_no = ?", (ch,)).fetchone()
         tele_rec = conn.execute("SELECT * FROM telematics_unified WHERE chassis_no = ?", (ch,)).fetchone()
+        srm_recs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM srm_leads WHERE chassis_no = ? ORDER BY COALESCE(lead_gen_dt, cal_day, '') DESC, service_due_dt DESC LIMIT 5",
+                (ch,),
+            ).fetchall()
+        ]
 
         oem_quote = get_oem_lubricant_quote(v.get("platform") or "LD_DIESEL", bool(v.get("is_cng_ev_bus")))
         offers = get_active_offers(conn, campaign_id=campaign_id)
@@ -1001,6 +1009,7 @@ def vehicle_detail(veh_key: str, campaign_id: int | None = Query(None)) -> dict[
         "recent_item_lines": recent_jobs,
         "free_service": dict(fs_rec) if fs_rec else None,
         "telematics": dict(tele_rec) if tele_rec else None,
+        "srm_leads": srm_recs,
         "oem_quote_items": oem_quote,
         "outreach_history": outreach,
         "phone_campaign_history": phone_campaign_history,
@@ -1044,6 +1053,66 @@ def pm_vehicles(
 def consumables_forecast(days_ahead: int = Query(15, ge=1, le=60)) -> dict[str, Any]:
     with db_session(DB_PATH) as conn:
         return get_consumables_forecast(conn, days_ahead)
+
+
+@protected_router.get("/api/srm")
+def vecv_srm_dashboard(
+    month: str = Query("ALL"),
+    tab: str = Query("open"),
+    process_type: str = Query("ALL"),
+    search: str = Query(""),
+    campaign_id: int | None = Query(None),
+    limit: int = Query(500, ge=1, le=2000),
+) -> dict[str, Any]:
+    with db_session(DB_PATH) as conn:
+        return get_vecv_srm_dashboard(
+            conn,
+            month=month,
+            tab=tab,
+            process_type=process_type,
+            search=search,
+            campaign_id=campaign_id,
+            limit=limit,
+        )
+
+
+@protected_router.get("/api/srm/export")
+def export_vecv_srm_csv(
+    month: str = Query("ALL"),
+    tab: str = Query("open"),
+    process_type: str = Query("ALL"),
+    search: str = Query(""),
+    campaign_id: int | None = Query(None),
+) -> Response:
+    with db_session(DB_PATH) as conn:
+        data = get_vecv_srm_dashboard(
+            conn,
+            month=month,
+            tab=tab,
+            process_type=process_type,
+            search=search,
+            campaign_id=campaign_id,
+            limit=2000,
+        )
+    cols = [
+        "cal_month", "chassis_no", "reg_no", "customer_name", "owner_phone", "driver_phone",
+        "model", "process_type", "service_type", "service_due_dt", "lead_status", "last_call_status",
+        "attempts", "booking_taken", "booking_id", "booking_slot", "converted", "jc_ro_no",
+        "lost_customer", "telematics_enabled", "last_service_dt", "last_service_km",
+        "last_6080_visit_dt", "ltv_6080_inr", "est_ticket_inr", "priority_bucket",
+        "newer_pan_india_service", "campaign_outcome", "campaign_notes",
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    writer.writeheader()
+    for row in data["items"]:
+        writer.writerow(row)
+    fname = f"vecv_srm_{month}_{tab}.csv".replace(" ", "_")
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @protected_router.get("/api/adaptive/insights")

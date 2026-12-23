@@ -255,6 +255,16 @@ def _score_roi_and_prob(
         logit += 1.20
         triggers.append("Due Callback Today")
 
+    srm_st = row.get("srm_lead_status") or ""
+    srm_booked_no_show = bool(row.get("srm_booking_taken") == 1 and row.get("srm_converted") != 1)
+    srm_open = bool(srm_st not in ("", "No Service", "SYSTEM REMOVED", "Booking Confirmed") and row.get("srm_converted") != 1)
+    if srm_booked_no_show:
+        logit += 0.95
+        triggers.append("SRM Booked No-Show")
+    elif srm_open:
+        logit += 0.50
+        triggers.append(f"SRM Lead ({srm_st})")
+
     if is_fresh_walkaway:
         logit += 1.15
         triggers.append("Recent Unbilled T0 Walk-Away")
@@ -697,5 +707,225 @@ def get_consumables_forecast(conn: sqlite3.Connection, days_ahead: int = 15) -> 
         "booked_vehicles": booked_cnt,
         "pipeline_due_vehicles": pipeline_cnt,
         "total_est_stock_value_inr": round(sum(x["est_value_inr"] for x in items)),
+        "items": items,
+    }
+
+
+def _srm_month_sort_key(cal_month: str | None) -> tuple[int, int]:
+    """Convert 'DEC 2026' -> (2026, 12) for descending chronological sort."""
+    if not cal_month:
+        return (0, 0)
+    m_map = {
+        "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+        "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+    }
+    parts = cal_month.upper().split()
+    if len(parts) == 2 and parts[0][:3] in m_map and parts[1].isdigit():
+        return (int(parts[1]), m_map[parts[0][:3]])
+    return (0, 0)
+
+
+def get_vecv_srm_dashboard(
+    conn: sqlite3.Connection,
+    month: str = "ALL",
+    tab: str = "open",
+    process_type: str = "ALL",
+    search: str = "",
+    campaign_id: int | None = None,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Replicate VECV BI SRM funnel KPIs enriched with verified CRM phones & live CRE tracking."""
+    raw_rows = conn.execute(
+        """
+        SELECT
+            s.*,
+            v.veh_key AS vm_veh_key,
+            v.customer_name,
+            v.owner_phone,
+            v.driver_phone,
+            v.phone_source,
+            v.priority_bucket,
+            v.ltv_6080_inr,
+            v.est_ticket_inr,
+            v.last_6080_visit_dt,
+            v.visits_6080,
+            v.last_odo AS vm_last_odo,
+            v.projected_odo,
+            v.pm_status,
+            v.days_25km_1y,
+            v.is_6080_vehicle,
+            v.is_cng_ev_bus,
+            v.recommended_template,
+            v.revenue_at_risk_score
+        FROM srm_leads s
+        LEFT JOIN vehicles_master v ON s.chassis_no = v.chassis_no
+        ORDER BY
+            (CASE WHEN s.booking_taken = 1 AND s.converted = 0 THEN 0
+                  WHEN s.converted = 0 AND COALESCE(s.lead_status, '') NOT IN ('No Service', 'SYSTEM REMOVED') THEN 1
+                  WHEN s.lost_customer = 1 THEN 2
+                  WHEN s.converted = 1 THEN 3
+                  ELSE 4 END),
+            COALESCE(s.service_due_dt, '9999-12-31') ASC,
+            COALESCE(v.est_ticket_inr, 0) DESC
+        """
+    ).fetchall()
+
+    # Deduplicate in case a chassis appears >1 time in vehicles_master
+    seen_keys: set[str] = set()
+    all_rows: list[dict[str, Any]] = []
+    for rr in raw_rows:
+        sk = rr["srm_key"]
+        if sk in seen_keys:
+            continue
+        seen_keys.add(sk)
+        d = dict(rr)
+        d["veh_key"] = d.get("vm_veh_key") or d["chassis_no"]
+        d["crm_matched"] = 1 if d.get("vm_veh_key") else 0
+        d["has_phone"] = 1 if (d.get("owner_phone") or d.get("driver_phone")) else 0
+        last_6080 = d.get("last_6080_visit_dt")
+        srm_dt = d.get("last_service_dt")
+        srm_km = d.get("last_service_km")
+        vm_odo = d.get("vm_last_odo")
+        d["newer_pan_india_service"] = 1 if (
+            (srm_dt and (not last_6080 or srm_dt > last_6080))
+            or (srm_km is not None and vm_odo is not None and srm_km > vm_odo + 1000)
+        ) else 0
+        d["is_booked_no_show"] = 1 if (d.get("booking_taken") == 1 and d.get("converted") != 1) else 0
+        ls = d.get("lead_status") or ""
+        d["is_closed"] = 1 if (d.get("converted") != 1 and ls in ("No Service", "SYSTEM REMOVED")) else 0
+        d["is_open_actionable"] = 1 if (d.get("converted") != 1 and ls not in ("No Service", "SYSTEM REMOVED")) else 0
+        d["is_pending"] = 1 if (d.get("converted") != 1 and ls in ("Pending", "Pending Try Again", "Try Again", "Try Again Contacted", "Follow up", "Pending Follow up")) else 0
+        all_rows.append(d)
+
+    months = sorted({r["cal_month"] for r in all_rows if r.get("cal_month")}, key=_srm_month_sort_key, reverse=True)
+    process_types = sorted({r["process_type"] for r in all_rows if r.get("process_type")})
+
+    def _compute_kpi(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        tot = len(subset)
+        att = sum(1 for r in subset if (r.get("attempts") or 0) > 0 or r.get("first_attempted_dt"))
+        bkg = sum(1 for r in subset if r.get("booking_taken") == 1)
+        conv = sum(1 for r in subset if r.get("converted") == 1)
+        bns = sum(1 for r in subset if r["is_booked_no_show"] == 1)
+        opn = sum(1 for r in subset if r["is_open_actionable"] == 1)
+        pend = sum(1 for r in subset if r["is_pending"] == 1)
+        lost = sum(1 for r in subset if r.get("lost_customer") == 1)
+        cls = sum(1 for r in subset if r["is_closed"] == 1)
+        matched = sum(1 for r in subset if r["crm_matched"] == 1)
+        with_ph = sum(1 for r in subset if r["has_phone"] == 1)
+        tel_on = sum(1 for r in subset if (r.get("telematics_enabled") or "").upper() == "Y")
+        drift = sum(1 for r in subset if r["newer_pan_india_service"] == 1)
+        est_pipe = sum(float(r.get("est_ticket_inr") or 18000.0) for r in subset if r["is_open_actionable"] == 1)
+        bns_val = sum(float(r.get("est_ticket_inr") or 18000.0) for r in subset if r["is_booked_no_show"] == 1)
+        return {
+            "total_leads": tot,
+            "attempted_leads": att,
+            "attempted_pct": round(100.0 * att / tot, 1) if tot else 0.0,
+            "booked_leads": bkg,
+            "booking_pct": round(100.0 * bkg / tot, 1) if tot else 0.0,
+            "converted_leads": conv,
+            "conversion_pct": round(100.0 * conv / tot, 1) if tot else 0.0,
+            "conversion_potential_pct": round(100.0 * (conv + opn) / tot, 1) if tot else 0.0,
+            "booked_no_shows": bns,
+            "open_actionable": opn,
+            "pending_leads": pend,
+            "lost_customers": lost,
+            "closed_leads": cls,
+            "crm_matched": matched,
+            "with_phone": with_ph,
+            "crm_phone_coverage_pct": round(100.0 * with_ph / matched, 1) if matched else 0.0,
+            "telematics_enabled_count": tel_on,
+            "newer_pan_india_service_count": drift,
+            "est_pipeline_inr": round(est_pipe, 0),
+            "booked_no_show_value_inr": round(bns_val, 0),
+        }
+
+    # Monthly Funnel respects process_type only so user can click any month row
+    pt_filtered = [
+        r for r in all_rows
+        if process_type.upper() == "ALL" or (r.get("process_type") or "").upper() == process_type.upper()
+    ]
+    monthly_funnel = []
+    for m in months:
+        m_rows = [r for r in pt_filtered if r.get("cal_month") == m]
+        mk = _compute_kpi(m_rows)
+        mk["month"] = m
+        monthly_funnel.append(mk)
+
+    # Filter by month & process_type for main KPIs & tabs
+    scoped = [
+        r for r in pt_filtered
+        if month.upper() == "ALL" or (r.get("cal_month") or "").upper() == month.upper()
+    ]
+    if search.strip():
+        q = search.strip().lower()
+        scoped = [
+            r for r in scoped
+            if q in (r.get("chassis_no") or "").lower()
+            or q in (r.get("reg_no") or "").lower()
+            or q in (r.get("customer_name") or "").lower()
+            or q in (r.get("owner_phone") or "").lower()
+            or q in (r.get("driver_phone") or "").lower()
+            or q in (r.get("booking_id") or "").lower()
+            or q in (r.get("jc_ro_no") or "").lower()
+        ]
+
+    kpis = _compute_kpi(scoped)
+
+    # Breakdowns
+    lead_status_counts: dict[str, int] = {}
+    call_status_counts: dict[str, int] = {}
+    for r in scoped:
+        lk = r.get("lead_status") or "Unknown"
+        ck = r.get("last_call_status") or "Unattempted"
+        lead_status_counts[lk] = lead_status_counts.get(lk, 0) + 1
+        call_status_counts[ck] = call_status_counts.get(ck, 0) + 1
+
+    tab_counts = {
+        "open": sum(1 for r in scoped if r["is_open_actionable"] == 1),
+        "booked_no_show": sum(1 for r in scoped if r["is_booked_no_show"] == 1),
+        "pending": sum(1 for r in scoped if r["is_pending"] == 1),
+        "converted": sum(1 for r in scoped if r.get("converted") == 1),
+        "lost": sum(1 for r in scoped if r.get("lost_customer") == 1),
+        "closed": sum(1 for r in scoped if r["is_closed"] == 1),
+        "all": len(scoped),
+    }
+
+    t = tab.lower()
+    if t == "open":
+        items = [r for r in scoped if r["is_open_actionable"] == 1]
+    elif t == "booked_no_show":
+        items = [r for r in scoped if r["is_booked_no_show"] == 1]
+    elif t == "pending":
+        items = [r for r in scoped if r["is_pending"] == 1]
+    elif t == "converted":
+        items = [r for r in scoped if r.get("converted") == 1]
+    elif t == "lost":
+        items = [r for r in scoped if r.get("lost_customer") == 1]
+    elif t == "closed":
+        items = [r for r in scoped if r["is_closed"] == 1]
+    else:
+        items = list(scoped)
+
+    items = items[:limit]
+    enrich_with_campaign_status(conn, items, campaign_id=campaign_id)
+
+    return {
+        "filters": {"month": month, "tab": tab, "process_type": process_type, "search": search},
+        "months": months,
+        "process_types": process_types,
+        "kpis": kpis,
+        "monthly_funnel": monthly_funnel,
+        "tab_counts": tab_counts,
+        "lead_status_breakdown": sorted(
+            [{"status": k, "count": v} for k, v in lead_status_counts.items()],
+            key=lambda x: x["count"],
+            reverse=True,
+        ),
+        "call_status_breakdown": sorted(
+            [{"status": k, "count": v} for k, v in call_status_counts.items()],
+            key=lambda x: x["count"],
+            reverse=True,
+        ),
+        "count": len(items),
         "items": items,
     }
